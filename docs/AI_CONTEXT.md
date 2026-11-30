@@ -12,6 +12,17 @@ Read this file when changing the recommendation logic, adding an LLM, or asking 
 - The local model is not backtested merely because it has collected 30 days.
 - The application is read-only and cannot place trades.
 
+## Caelum MCP server (how agents use this repo today)
+
+Agents never call an LLM API from this code. The user's own agent (Claude Code, Codex, Cursor) connects to
+`caelum mcp` and calls read-only tools; all AI reasoning runs on the user's subscription. The server sends
+instructions and three prompts (`scout`, `skeptic`, `settlement_check`) that tell agents to:
+
+- start with `scan_opportunities`, then `analyze_event` before recommending anything;
+- quote edge, tier, backtested hit rate and every warning;
+- treat a large gap with a liquid market as a likely model blind spot;
+- never present output as financial advice.
+
 ## If an LLM is added later
 
 Use it to explain already-calculated facts, not to silently replace the math.

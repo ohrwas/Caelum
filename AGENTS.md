@@ -1,8 +1,18 @@
 # AGENTS.md
 
-This is a read-only NYC weather-market dashboard built with FastAPI, React, and TypeScript.
+This repo has two parts:
+- `caelum`, a read-only scanner, CLI and MCP server for every Kalshi daily temperature market (Python package in `backend/caelum`);
+- the original NYC dashboard, built with FastAPI, React and TypeScript.
 
 ## Project map
+
+- `backend/caelum/sources/`: Kalshi, Open-Meteo, METAR/IEM and NWS clients (fetch and parse only)
+- `backend/caelum/model.py`: blend, error model and settlement-day distributions (pure, numpy/scipy)
+- `backend/caelum/calibration.py`: history download, model fit and walk-forward backtest
+- `backend/caelum/scanner.py`: edge, fees, tiers and ranking
+- `backend/caelum/engine.py`: the facade used by the CLI and the MCP server
+- `backend/caelum/mcp_server.py`, `cli.py`, `connect.py`: MCP (official SDK), Typer CLI, agent registration
+- `backend/tests_caelum/`: offline tests for the caelum package
 
 - `backend/app/clients/`: external NWS and Kalshi parsing
 - `backend/app/services/`: dashboard assembly and recommendation math
@@ -16,7 +26,11 @@ This is a read-only NYC weather-market dashboard built with FastAPI, React, and 
 ## Commands
 
 ```bash
-# Backend tests
+# Caelum package: install, test, try
+uv sync && uv run pytest -q
+uv run caelum scan --limit 10
+
+# Dashboard backend tests
 cd backend && PYTHONPATH=. python -m unittest discover -s tests -v
 
 # Backend development server
@@ -37,6 +51,13 @@ cd frontend && npm run dev
 - Keep the application read-only. It must not authenticate to Kalshi or place orders.
 - Keep secrets, private keys, `.env`, build output, and dependencies out of git.
 - Keep the app live-data only. Do not add invented fallback data when a provider fails.
+
+## When changing the caelum model or scanner
+
+- Every input that changes a probability must be backtestable from archived data; context-only inputs may only add warnings.
+- Keep the live path and `calibration.evaluate` doing the same thing, or the backtest stops describing reality.
+- Never loosen the `lock` rule without new walk-forward evidence. Bump `calibration.SCHEMA` when calibration output changes.
+- Prefer a maintained library over hand-written plumbing (MCP SDK, Typer, numpy/scipy, cachetools).
 
 ## When changing external data clients
 
