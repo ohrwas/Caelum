@@ -18,8 +18,8 @@ Agents never call an LLM API from this code. The user's own agent (Claude Code, 
 `caelum mcp` and calls read-only tools; all AI reasoning runs on the user's subscription. The server sends
 instructions and three prompts (`scout`, `skeptic`, `settlement_check`) that tell agents to:
 
-- start with `scan_opportunities`, then `analyze_event` before recommending anything;
-- quote edge, tier, backtested hit rate and every warning;
+- start with `scan_opportunities` and `structure_signals`, then `analyze_event` before recommending anything;
+- quote edge, tier, the price-backtest evidence (trades, ROI and its interval) and every warning;
 - treat a large gap with a liquid market as a likely model blind spot;
 - never present output as financial advice.
 
