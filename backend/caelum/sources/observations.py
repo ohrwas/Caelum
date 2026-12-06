@@ -185,7 +185,9 @@ class Observations:
 
     def climate_reports(self, station: Station, year: int) -> dict[date, ClimateReport]:
         """Parsed CLI reports for one station and year (IEM). Includes today's preliminary report."""
-        data = self.http.get_json("https://mesonet.agron.iastate.edu/json/cli.py", {"station": station.icao, "year": year}, ttl=900, disk_ttl=6 * 3600)
+        past = year < datetime.now(timezone.utc).year  # a finished year never changes
+        data = self.http.get_json("https://mesonet.agron.iastate.edu/json/cli.py", {"station": station.icao, "year": year},
+                                  ttl=900, disk_ttl=(30 * 86400) if past else 6 * 3600)
         return {r.day: r for r in (_report(row) for row in data.get("results", [])) if r}
 
     def climate_reports_on(self, day: date) -> dict[str, ClimateReport]:

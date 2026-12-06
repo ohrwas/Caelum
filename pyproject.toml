@@ -1,7 +1,7 @@
 [project]
 name = "caelum"
-version = "0.3.0"
-description = "Read-only scanner and MCP server for Kalshi and Polymarket daily temperature markets, backed by free weather data and price backtests."
+version = "0.4.0"
+description = "Decision support for Kalshi and Polymarket weather markets: settlement facts, live state, calibrated forecasts and how far to trust them. MCP server and CLI."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

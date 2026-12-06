@@ -1,4 +1,10 @@
-"""Trade the replayed forecasts against real historical prices.
+"""Measure the replayed forecasts against real historical prices.
+
+Caelum does not recommend trades. This module exists so a brief can say, with evidence, how
+far to trust the forecast versus the market in each situation: "trust" statistics below.
+The P&L simulations are kept as research (they show, for example, that buying wherever the
+model disagrees with Kalshi lost money after fees).
+
 
 For every settled Kalshi and Polymarket temperature event in the replay window, and
 every checkpoint at which Caelum would have produced a forecast, this module looks up
@@ -332,11 +338,8 @@ def run(engine, polymarket: bool = True) -> dict:
             **({venue: summarize(part) for venue, part in filled.groupby("venue")} if not filled.empty else {}),
         }
 
-    evidence = buckets(first_signals(stacked_sides[stacked_sides["edge"] >= THRESHOLDS[0]]))
-    best_margin = max(MAKER_MARGINS, key=lambda m: (report["maker"][f"margin={m}"]["all"].get("roi") or -1))
-    best_ci = (report["maker"][f"margin={best_margin}"]["all"].get("roi_90ci") or [-1])[0]
-    best_margin = best_margin if best_ci > 0 else None  # no maker quotes unless resting orders made money
-    report["maker_best_margin"] = best_margin
+    trust = trust_stats(df, stacking)
+    report["trust"] = trust
     report["notes"] = [
         "Taker trades buy at the historical ask and pay the venue's taker fee; each contract side is counted once (first signal).",
         "'combined' uses the market-aware probability on out-of-sample days only (fitted on the oldest 60% of days).",
@@ -349,8 +352,8 @@ def run(engine, polymarket: bool = True) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     df.to_csv(out / "samples.csv.gz", index=False, compression="gzip")
     (out / "report.json").write_text(json.dumps(report, indent=1, default=_json))
-    (out / "stacking.json").write_text(json.dumps({"models": stacking, "maker_margin": best_margin}, indent=1))
-    (out / "evidence.json").write_text(json.dumps(evidence, default=_json))
+    (out / "stacking.json").write_text(json.dumps({"models": stacking}, indent=1))
+    (out / "trust.json").write_text(json.dumps(trust, indent=1, default=_json))
     return report
 
 
@@ -361,11 +364,11 @@ def load_stacking() -> dict:
         return {}
 
 
-def load_evidence() -> list[dict]:
+def load_trust() -> dict:
     try:
-        return json.loads((backtest_dir() / "evidence.json").read_text())
+        return json.loads((backtest_dir() / "trust.json").read_text())
     except (OSError, ValueError):
-        return []
+        return {}
 
 
 def load_report() -> dict:
@@ -375,30 +378,62 @@ def load_report() -> dict:
         return {}
 
 
-def find_evidence(evidence: list[dict], venue: str, mode: str, hour: float | None, price: float, edge: float) -> dict | None:
-    """The backtest bucket matching a live idea (checkpoint hour at or before `hour`)."""
-    def bucket(value, edges):
-        for lo, hi in zip(edges, edges[1:]):
-            if lo <= value <= hi:
-                return lo, hi
-        return None
-
-    pb, eb = bucket(price, PRICE_BUCKETS), bucket(edge, EDGE_BUCKETS)
-    if pb is None or eb is None:
-        return None
-    candidates = [e for e in evidence if e["venue"] == venue and e["mode"] == mode and _in(e["price_bucket"], pb) and _in(e["edge_bucket"], eb)]
-    if hour is not None:
-        earlier = [e for e in candidates if e["hour"] <= hour]
-        candidates = earlier or candidates
-    return max(candidates, key=lambda e: (e["hour"], e["trades"])) if candidates else None
+DISAGREEMENT_BUCKETS = ((0.10, 0.20), (0.20, 0.30), (0.30, 1.01))
 
 
-def _in(label: str, bounds: tuple[float, float]) -> bool:
-    try:
-        lo, hi = (float(x) for x in label.strip("([]").split(","))
-    except ValueError:
-        return False
-    return abs(hi - bounds[1]) < 1e-6 and (abs(lo - bounds[0]) < 1e-6 or lo < bounds[0] + 1e-6)
+def trust_stats(df: pd.DataFrame, stacking: dict) -> dict:
+    """How reliable the forecast and the market have been, per venue and situation.
+
+    No fitting is involved except the combined model's scores (copied from `stacking`, which
+    are out-of-sample). For each disagreement size it reports which view landed closer to the
+    actual outcome, so an agent can weigh a disagreement by its track record.
+    """
+    df = df.copy()
+    df["mid"] = (df["bid"] + df["ask"]) / 2
+    df["group"] = mode_group(df["mode"], df["hour"])
+    usable = df[(df["mid"] > CLIP) & (df["mid"] < 1 - CLIP)]
+    groups = {}
+    for (venue, group), part in usable.groupby(["venue", "group"]):
+        y = part["result"].to_numpy()
+        diff = (part["p_model"] - part["mid"]).abs()
+        buckets_out = []
+        for lo, hi in DISAGREEMENT_BUCKETS:
+            sel = part[(diff >= lo) & (diff < hi)]
+            if len(sel) < 30:
+                continue
+            model_err = (sel["result"] - sel["p_model"]).abs()
+            market_err = (sel["result"] - sel["mid"]).abs()
+            buckets_out.append({
+                "difference": f"{lo:.0%}-{min(hi, 1):.0%}", "brackets": int(len(sel)), "days": int(sel["day"].nunique()),
+                "market_closer": round(float((market_err < model_err).mean()), 3),
+                "forecast_closer": round(float((model_err < market_err).mean()), 3),
+                "brier_market": _brier(sel["result"].to_numpy(), sel["mid"]),
+                "brier_forecast": _brier(sel["result"].to_numpy(), sel["p_model"]),
+            })
+        key = f"{venue}:{group}"
+        combined = stacking.get(key, {})
+        groups[key] = {
+            "brackets": int(len(part)), "days": int(part["day"].nunique()),
+            "log_loss": {"market": _log_loss(y, part["mid"]), "forecast": _log_loss(y, part["p_model"]),
+                         **({"combined_out_of_sample": combined["oos_log_loss"]["combined"]} if combined else {})},
+            "brier": {"market": _brier(y, part["mid"]), "forecast": _brier(y, part["p_model"])},
+            "forecast_weight_in_combined": combined.get("coef_model"),
+            "when_they_disagree": buckets_out,
+            "reading": _reading(_log_loss(y, part["mid"]), _log_loss(y, part["p_model"]), combined, venue),
+        }
+    return {"window": [df["day"].min(), df["day"].max()], "groups": groups,
+            "note": "Lower log loss / Brier is better. Kalshi prices are hourly candle closes; Polymarket prices are last trades (approximate)."}
+
+
+def _reading(market_ll: float, model_ll: float, combined: dict, venue: str) -> str:
+    combined_ll = combined["oos_log_loss"]["combined"] if combined else None
+    caveat = " (Polymarket prices here are last trades, which can be stale; treat this as approximate.)" if venue == "polymarket" else ""
+    if model_ll < market_ll:
+        extra = " Combining the two did better still, out of sample." if combined_ll is not None and combined_ll < model_ll - 0.002 else ""
+        return "The forecast has been better calibrated than the market price here." + extra + caveat
+    if combined_ll is not None and combined_ll < market_ll - 0.002:
+        return "The market has been the better single guide, but adding the forecast improved on it out of sample." + caveat
+    return "The market has been the better guide here; treat forecast disagreements with caution." + caveat
 
 
 def _log_loss(y, p) -> float:

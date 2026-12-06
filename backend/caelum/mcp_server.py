@@ -1,8 +1,9 @@
-"""`caelum mcp`: Caelum as an MCP server, so Claude Code, Codex, Cursor or any MCP agent can
-scout Kalshi and Polymarket temperature markets with the user's own subscription.
+"""`caelum mcp`: Caelum as an MCP server. Claude Code, Codex or any MCP agent gets
+decision-support tools for Kalshi and Polymarket weather markets, on the user's own subscription.
 
-Built on the official MCP Python SDK. All market tools are read-only. While the server
-runs, background threads keep calibrations fresh and (once started) watch for alerts.
+Caelum supplies facts, forecasts and how reliable each has been. It never recommends a trade.
+Built on the official MCP Python SDK. Background threads keep calibrations fresh and, once
+started, watch for events.
 """
 
 import threading
@@ -18,21 +19,18 @@ from caelum.http import ProviderError
 from caelum.watch import Watcher
 
 INSTRUCTIONS = """\
-Caelum scouts daily high/low temperature markets on Kalshi (24 US cities, NWS climate reports) and
-Polymarket (~50 cities worldwide, routine METAR reports) with free weather data: nine forecast models,
-ensembles, live station reports, NWS forecasts and official climate reports. Each station is calibrated
-on ~400 days of settlements and replayed walk-forward; a price backtest trades those replays against real
-historical prices.
+Caelum is decision support for daily high/low temperature markets on Kalshi (24 US cities, settled on NWS
+climate reports) and Polymarket (~50 cities worldwide, settled on routine METAR reports). It reports facts,
+forecasts and how reliable each has been. It never recommends a trade; decisions belong to the user.
 
-How to use it well:
-1. scan_opportunities first. Each idea has a market-aware probability (model combined with the price,
-   fitted on past prices), edge after fees, a tier and evidence. Tier 'proven' means this kind of idea made
-   money at real past prices (90% CI above zero). 'lock' means 95%+ likely with a 95%+ backtested hit rate.
-2. analyze_event before recommending anything. Read warnings. Quote the evidence (trades, ROI and its CI).
-3. Also check structure_signals (bracket-sum arbitrage, nearby-station and cross-venue mispricing) and the
-   maker_quote on each idea: resting orders pay no fee on these venues.
-4. If backtest_report shows the model adds nothing beyond the market in a situation, say so.
-5. Never present output as financial advice. Caelum is read-only and cannot trade.
+A good process:
+1. screen_markets to see what is open (phase, value so far, decided brackets, forecast vs market).
+2. decision_brief on a market: settlement rules, current state, forecast outlook, market view, trust
+   (how forecast and market have each performed in this situation), risks, and what would change the picture.
+3. compare_markets before treating two markets as the same bet (same city often means a different station or rule).
+4. base_rates and probability for specific questions; get_observations / get_forecasts for raw data.
+5. Present the trade-offs to the user. Quote the trust numbers. If the market has historically been the better
+   guide in this situation, say so plainly. Never present output as financial advice.
 """
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True, idempotentHint=True)
@@ -76,78 +74,86 @@ def _venues(venue: str) -> tuple[str, ...]:
 
 
 @server.tool(annotations=READ)
-async def scan_opportunities(
-    venue: str = "all",
-    day: str = "all",
-    kind: str = "all",
-    cities: list[str] | None = None,
-    min_edge: float = 0.02,
-    tier: str | None = None,
-    sort: str = "tier",
-    limit: int = 15,
-) -> dict:
-    """Rank buyable contract sides across open daily temperature markets.
-
+async def screen_markets(venue: str = "all", day: str = "all", kind: str = "all", cities: list[str] | None = None,
+                         sort: str = "difference", limit: int = 25) -> dict:
+    """Overview of open temperature markets to decide which to look at. Per market: phase, hours left, value so
+    far, decided brackets, forecast vs market most likely bracket, the largest forecast-vs-market difference, volume.
     venue: kalshi | polymarket | all. day: today | tomorrow | all. kind: high | low | all.
-    cities: names ("Chicago", "London") or station ids ("MDW", "EGLC"). min_edge: dollars per $1 contract after fees.
-    tier: minimum tier proven | lock | strong | lean. sort: tier | evidence | edge | probability | roi.
-    Each idea: market-aware probability, model-only probability, market price, fee, edge, tier, the price-backtest
-    evidence for similar ideas, a maker quote, the station's hit rate, and warnings.
-    """
-    return await _run(engine.scan, day, kind, cities, min_edge, tier, sort, max(1, min(limit, 50)), not _jobs["calibrating"], _venues(venue))
+    sort: difference | closing | volume | decided. No recommendations."""
+    return await _run(engine.screen, day, kind, cities, sort, max(1, min(limit, 100)), not _jobs["calibrating"], _venues(venue))
 
 
 @server.tool(annotations=READ)
-async def analyze_event(event: str) -> dict:
-    """Deep dive on one event: a Kalshi ticker ("KXHIGHNY-26NOV30") or Polymarket slug
-    ("highest-temperature-in-london-on-december-1-2026"). Returns the distribution, every side with edge,
-    evidence and maker quote, inputs (nine models, blend, observations, preliminary report, rest-of-day nowcast),
-    ensemble range, NWS forecast, the station's record, rules and settlement notes."""
-    return await _run(engine.analyze, event)
+async def decision_brief(market: str) -> dict:
+    """Everything needed to reason about one market: a Kalshi ticker ("KXHIGHNY-26DEC07") or Polymarket slug
+    ("highest-temperature-in-london-on-december-7-2026"). Sections: settlement (rule, station, day window, rounding),
+    state (value so far, decided brackets, climate reports), outlook (forecast distribution, nine models, ensemble,
+    NWS), brackets (forecast, market and combined probability per bracket), trust (how forecast and market have
+    performed in this situation), risks, what_would_change (next report, next model run), related_markets."""
+    return await _run(engine.brief, market)
+
+
+@server.tool(annotations=READ)
+async def probability(market: str, at_least: float | None = None, at_most: float | None = None) -> dict:
+    """Forecast probability, and the market's implied range, that a market settles within [at_least, at_most]
+    (in the market's unit). Works for any threshold, not just the listed brackets."""
+    return await _run(engine.probability, market, at_least, at_most)
+
+
+@server.tool(annotations=READ)
+async def compare_markets(market_a: str, market_b: str) -> dict:
+    """Are two markets the same bet? Lists every settlement difference (station, rule, day window, unit), the
+    historical gap between their settled values at this time of year, the gap the markets imply now, and for the
+    same station a rule check (an official high can't be below the highest routine report)."""
+    return await _run(engine.compare, market_a, market_b)
+
+
+@server.tool(annotations=READ)
+async def base_rates(city: str, day: str = "today", kind: str = "high", at_least: float | None = None,
+                     at_most: float | None = None, venue: str = "kalshi") -> dict:
+    """Climatology: how the settled value has been distributed within a week of this date (15 years of NWS
+    climate reports for Kalshi stations; ~400 days of METAR extremes otherwise), and how often it fell in a range."""
+    return await _run(engine.base_rates, city, day, kind, at_least, at_most, venue)
 
 
 @server.tool(annotations=READ)
 async def structure_signals(venue: str = "all") -> dict:
-    """Edges from how markets relate, not the forecast: bracket-sum arbitrage (locked profit after fees),
-    nearby stations priced against their usual gap, and Kalshi vs Polymarket mispricing (including same-station
-    rule checks: the official high can't be below the highest routine report)."""
+    """Cross-market consistency: events whose bracket prices sum to a locked-in gap after fees, nearby stations
+    priced far from their usual gap, and same-station Kalshi vs Polymarket contradictions at tradeable prices."""
     return await _run(engine.structure, _venues(venue))
 
 
 @server.tool(annotations=READ)
-async def backtest_report() -> dict:
-    """Results of trading Caelum's replayed forecasts against real historical prices: taker P&L by edge threshold
-    and venue (model-only and market-aware), maker P&L by margin, and whether the model adds information beyond
-    the market price (out-of-sample log loss for market, model and combined)."""
+async def trust_report() -> dict:
+    """How the forecast, the market and the two combined have performed against real outcomes and prices, per venue
+    and situation, including who was closer when they disagreed by 10-20, 20-30 and 30+ points."""
     return await _run(engine.backtest_report)
 
 
 @server.tool(annotations=ACTS)
 async def run_backtest(polymarket: bool = True) -> dict:
-    """Start (in the background) a price backtest over the last 90 days of settled events. The first run downloads
-    price history (several minutes); later runs reuse the cache. Check progress with status."""
-    started = _background("backtest", lambda: engine.backtest(polymarket))
-    return {"started": started, "running": _jobs["backtesting"]}
+    """Start (in the background) the price backtest behind trust_report: the last 90 days of settled events. The
+    first run downloads price history (several minutes). Check progress with status."""
+    return {"started": _background("backtest", lambda: engine.backtest(polymarket)), "running": _jobs["backtesting"]}
 
 
 @server.tool(annotations=READ)
 async def get_observations(city: str) -> dict:
-    """What a station has measured today: high/low so far (climate day and local day, routine reports only),
-    latest METAR, recent reports, 6-hour groups, and recent official climate reports for Kalshi stations."""
+    """A station's readings today: high/low so far (climate day and local day, routine reports only), latest METAR,
+    recent reports, 6-hour groups, and recent official climate reports for Kalshi stations."""
     return await _run(engine.observations, city)
 
 
 @server.tool(annotations=READ)
 async def get_forecasts(city: str, day: str = "today", unit: str = "F") -> dict:
-    """Nine weather models' high and low for a station on a day (today | tomorrow | YYYY-MM-DD), in F or C,
-    plus the calibrated blend and how much the models disagree."""
+    """Nine weather models' high and low for a station on a day (today | tomorrow | YYYY-MM-DD), in F or C, plus the
+    calibrated blend and how much the models disagree."""
     return await _run(engine.forecasts, city, day, unit)
 
 
 @server.tool(annotations=READ)
 async def track_record(city: str | None = None, kind: str | None = None) -> dict:
-    """Forecast accuracy from the walk-forward replay, per target and pooled by venue: MAE, Brier, and the hit rate
-    of 95%+ calls next-day and intraday, plus the blend vs the best single model."""
+    """Forecast accuracy from the walk-forward replay (no look-ahead), per station and pooled by venue."""
     return await _run(engine.track_record, city, kind)
 
 
@@ -158,20 +164,19 @@ async def list_markets(venue: str = "all", refresh: bool = False) -> dict:
 
 
 @server.tool(annotations=ACTS)
-async def start_watch(interval_seconds: int = 120, min_edge: float = 0.03) -> dict:
-    """Start a background watcher that re-scans every interval and records alerts: a probability that jumped on new
-    data before the price followed, a newly backed idea, or a new bracket-sum arbitrage. Read them with get_alerts."""
+async def start_watch(interval_seconds: int = 300) -> dict:
+    """Start a background watcher that re-assesses open markets and records factual events: new reports, brackets
+    decided, climate reports published, forecast or market moves of 15+ points, rule changes, bracket-sum gaps."""
     if not _jobs["watching"]:
-        watcher.min_edge = min_edge
         _jobs["watching"] = True
-        threading.Thread(target=watcher.run, kwargs={"interval": max(60, interval_seconds), "stop": _stop}, daemon=True).start()
-    return {"watching": True, "interval_seconds": max(60, interval_seconds)}
+        threading.Thread(target=watcher.run, kwargs={"interval": max(120, interval_seconds), "stop": _stop}, daemon=True).start()
+    return {"watching": True, "interval_seconds": max(120, interval_seconds)}
 
 
 @server.tool(annotations=READ)
-async def get_alerts(since: str | None = None, limit: int = 50) -> dict:
-    """Alerts recorded by the watcher (newest last). since: ISO time to only return newer alerts."""
-    return {"watching": _jobs["watching"], "ticks": watcher.ticks, "alerts": watcher.recent(since, limit)}
+async def get_events(since: str | None = None, types: list[str] | None = None, limit: int = 100) -> dict:
+    """Events recorded by the watcher (newest last). since: ISO time. types: filter, e.g. ["new_report", "bracket_decided"]."""
+    return {"watching": _jobs["watching"], "ticks": watcher.ticks, "events": watcher.recent(since, limit, types)}
 
 
 @server.tool(annotations=ACTS)
@@ -180,39 +185,43 @@ async def status(start_calibration: bool = False) -> dict:
     start_calibration=true refreshes stale stations now."""
     if start_calibration:
         _background("calibration", engine.calibrate)
-    return {**_jobs, "stale_targets": len(engine.stale_targets()), "backtest_available": bool(engine.context().stacking)}
+    ctx = engine.context()
+    return {**_jobs, "stale_targets": len(engine.stale_targets()), "trust_available": bool(ctx.trust)}
 
 
 @server.prompt()
-def scout(note: str = "") -> str:
-    """Find and vet the best weather-market ideas like a careful analyst."""
+def decide(market: str, question: str = "") -> str:
+    """Walk through a decision about one market, step by step, without recommending a trade."""
     return (
-        "Act as a disciplined weather-market analyst using the Caelum tools.\n"
-        "1. Call scan_opportunities (sort='tier') and structure_signals. 2. For the top 5 ideas call analyze_event.\n"
-        "3. For each idea state: venue, side and price, market-aware vs model vs market probability, edge after fees, tier, "
-        "the backtest evidence (trades, ROI and its 90% interval), the maker quote, and every warning.\n"
-        "4. Prefer ideas whose evidence interval is above zero. Treat a big model-vs-market gap without evidence as a likely blind spot.\n"
-        "5. Finish with a ranked shortlist and what would change your mind (the next METAR, the next model run). "
-        "This is research, not financial advice." + (f"\nUser note: {note}" if note else "")
+        f"Help me think through market {market} using Caelum. Work in this order and keep each step short:\n"
+        "1. Settlement: call decision_brief. Say exactly what decides it, the day window in local time, and when the answer is final.\n"
+        "2. State: what is already known (value so far, decided brackets, climate reports).\n"
+        "3. Outlook vs market: where the forecast and the market agree and differ, bracket by bracket.\n"
+        "4. Trust: quote the trust numbers for this situation. Which view has been the better guide, and by how much?\n"
+        "5. Risks: list the specific risks from the brief and any you see (check compare_markets for related markets).\n"
+        "6. What would change the picture, and when.\n"
+        "End with the trade-offs in plain words and the open questions. Do not tell me what to trade."
+        + (f"\nMy question: {question}" if question else "")
     )
 
 
 @server.prompt()
-def skeptic(event: str) -> str:
-    """Argue against an idea before anyone acts on it."""
+def skeptic(market: str) -> str:
+    """Stress-test a view of a market before anyone relies on it."""
     return (
-        f"Use analyze_event('{event}') and get_observations for its station. Argue as hard as you can that the idea is wrong: "
-        "fronts, sea breezes, clouds, timing of the high/low, report-vs-official gaps, settlement-rule details, stale data, thin "
-        "evidence, a market that knows more. Check backtest_report for this venue and situation. Verdict: robust, fragile, or wrong."
+        f"Use decision_brief('{market}') and get_observations for its station. Argue as hard as you can against the forecast's view: "
+        "fronts, sea breezes, clouds, timing of the high/low, the gap between reports and the official value, settlement-rule "
+        "details, stale data, a market that may know more. Use trust_report for this venue and situation. Verdict: robust, fragile, or wrong."
     )
 
 
 @server.prompt()
-def settlement_check(event: str) -> str:
-    """Check exactly how and when an event settles."""
+def settlement_check(market: str) -> str:
+    """Explain exactly how and when a market settles."""
     return (
-        f"Use analyze_event('{event}'). Explain which station and rule settle it (NWS climate report vs routine METARs), the day window "
-        "in local clock time, the unit and rounding, when trading stops, and what the latest reports already lock in."
+        f"Use decision_brief('{market}'). Explain which station and rule settle it (NWS climate report vs routine METARs), the day window "
+        "in local clock time, the unit and rounding, when trading stops, what the latest reports already decide, and how it differs "
+        "from related markets in the same city."
     )
 
 

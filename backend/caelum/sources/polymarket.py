@@ -147,22 +147,25 @@ class Polymarket:
         return parsed
 
     def closed_events(self, since: date) -> list[dict]:
-        """Raw closed temperature events since a date (newest first), both kinds."""
+        """Raw closed temperature events since a date (newest first), both kinds.
+
+        Uses the keyset endpoint: the offset endpoint refuses offsets past ~2,000.
+        """
         out = []
         for tag in TAGS.values():
-            offset = 0
+            cursor, seen = None, set()
             while True:
-                data = self.http.get_json(
-                    f"{GAMMA}/events",
-                    {"tag_slug": tag, "closed": "true", "limit": 500, "offset": offset, "order": "endDate", "ascending": "false"},
-                    ttl=3600,
-                )
-                batch = data if isinstance(data, list) else []
+                params = {"tag_slug": tag, "closed": "true", "limit": 500, "order": "endDate", "ascending": "false"}
+                if cursor:
+                    params["after_cursor"] = cursor
+                data = self.http.get_json(f"{GAMMA}/events/keyset", params, ttl=3600)
+                batch = data.get("events", []) if isinstance(data, dict) else []
                 keep = [e for e in batch if (_time(e.get("endDate")) or datetime.now(timezone.utc)).date() >= since]
                 out += keep
-                if not batch or len(keep) < len(batch):  # pages are newest first: stop once past `since`
+                cursor = data.get("next_cursor") if isinstance(data, dict) else None
+                if not batch or not cursor or cursor in seen or len(keep) < len(batch):  # newest first: stop once past `since`
                     break
-                offset += len(batch)
+                seen.add(cursor)
         return out
 
     def price_history(self, event_slug: str, tokens: list[str], start: datetime, end: datetime) -> dict[str, list[dict]]:
