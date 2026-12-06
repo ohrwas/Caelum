@@ -62,11 +62,16 @@ class Http:
         host = url.split("/")[2]
         slot = self._host_slots.get(host)
         try:
-            if slot:
-                with slot:
+            for attempt in range(3):
+                if slot:
+                    with slot:
+                        response = self.session.get(url, params=params, timeout=self.timeout)
+                else:
                     response = self.session.get(url, params=params, timeout=self.timeout)
-            else:
-                response = self.session.get(url, params=params, timeout=self.timeout)
+                wait = _short_wait(response)
+                if wait is None or attempt == 2:
+                    break
+                clock.sleep(wait)  # per-minute limits clear quickly; daily limits fail fast below
             if response.status_code == 429:
                 raise ProviderError(f"{host}: {_rate_limit_message(response)}")
             response.raise_for_status()
@@ -106,6 +111,22 @@ class Http:
             if ttl not in self._caches:
                 self._caches[ttl] = TTLCache(maxsize=512, ttl=ttl)
             return self._caches[ttl]
+
+
+def _short_wait(response) -> float | None:
+    """Seconds to wait before retrying a 429 that clears within ~1.5 minutes, else None."""
+    if response.status_code != 429:
+        return None
+    try:
+        after = float(response.headers.get("Retry-After", "nan"))
+    except ValueError:
+        after = float("nan")
+    text = response.text[:200].lower()
+    if after == after and after <= 90:
+        return after + 1
+    if "minutely" in text or "too many requests" in text:
+        return 61 if "minutely" in text else 15
+    return None
 
 
 def _rate_limit_message(response) -> str:

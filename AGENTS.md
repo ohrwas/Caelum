@@ -1,7 +1,7 @@
 # AGENTS.md
 
 This repo has two parts:
-- `caelum`, a read-only scanner, CLI and MCP server for Kalshi and Polymarket daily temperature markets (Python package in `backend/caelum`);
+- `caelum`, read-only decision support (CLI and MCP server) for Kalshi and Polymarket daily temperature markets (Python package in `backend/caelum`);
 - the original NYC dashboard, built with FastAPI, React and TypeScript.
 
 ## Project map
@@ -10,10 +10,10 @@ This repo has two parts:
 - `backend/caelum/markets.py`: venue-neutral Event, Bracket, settlement Spec and Fees
 - `backend/caelum/model.py`: blend, error model and settlement-day distributions (numpy/scipy)
 - `backend/caelum/calibration.py`: history download, fit, no-look-ahead walk-forward replay
-- `backend/caelum/pricebacktest.py`: replay vs real historical prices, market-aware probability (scikit-learn), evidence buckets
-- `backend/caelum/scanner.py`: fees, edge, tiers, evidence, maker quotes, ranking
+- `backend/caelum/pricebacktest.py`: replay vs real historical prices; trust statistics and the combined probability (scikit-learn)
+- `backend/caelum/brief.py`: decision briefs (settlement, state, outlook, market, trust, risks, what would change)
 - `backend/caelum/structure.py`: bracket-sum arbitrage, nearby-station and cross-venue checks
-- `backend/caelum/watch.py`: timed re-scans and alerts
+- `backend/caelum/watch.py`: timed re-assessments emitting factual events
 - `backend/caelum/engine.py`: the facade used by the CLI and the MCP server
 - `backend/caelum/mcp_server.py`, `cli.py`, `connect.py`: MCP (official SDK), Typer CLI, agent registration
 - `backend/tests_caelum/`: offline tests for the caelum package
@@ -51,7 +51,7 @@ cd frontend && npm run dev
 - Every input that changes a probability must be backtestable from archived data; context-only inputs may only add warnings.
 - Replays must never see data issued after the checkpoint. Use archived forecasts at least one day older than the valid hour on the settlement day and two days older the evening before.
 - Keep the live path and `calibration.replay` doing the same thing, or the backtests stop describing reality.
-- Never loosen the `proven` or `lock` rules without new out-of-sample evidence. Bump `calibration.SCHEMA` when calibration output changes.
+- Caelum never recommends trades: no edge rankings, tiers or buy/sell language in outputs. Report facts, probabilities and their measured reliability. Bump `calibration.SCHEMA` when calibration output changes.
 - Prefer a maintained library over hand-written plumbing (MCP SDK, Typer, numpy/scipy, pandas, scikit-learn, cachetools).
 
 ## When changing external data clients

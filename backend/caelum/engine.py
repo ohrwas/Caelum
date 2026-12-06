@@ -2,18 +2,20 @@
 
 import json
 import sys
+from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 import numpy as np
 
-from caelum import pricebacktest, structure
+import math
+
+from caelum import brief, pricebacktest, structure
 from caelum.calibration import CalibrationStore, LeadFit, StationCalibration, Target, caelum_home, calibrate_target
 from caelum.climate import convert_f, day_of, day_window, hour_of_day, hours_left, utc_now
 from caelum.http import Http, ProviderError
 from caelum.markets import KALSHI_SPEC, Event, Spec
 from caelum.model import DEFAULT_ERROR, DEFAULT_PEAK_EXCESS, Blend, Distribution, conditioned_distribution, forecast_distribution, remaining_scale, rest_of_day_extreme
-from caelum.scanner import Context, Opportunity, market_distribution, rank, score_event
 from caelum.sources.kalshi import Kalshi
 from caelum.sources.nws import Nws
 from caelum.sources.observations import Observations
@@ -21,25 +23,15 @@ from caelum.sources.openmeteo import MODEL_LABELS, MODELS, OpenMeteo, daily_extr
 from caelum.sources.polymarket import Polymarket
 from caelum.stations import SEED_SERIES, STATIONS, Station, all_known, find_station, get_station, resolve_icao
 
-DISCLAIMER = (
-    "Research output, not financial advice. Caelum is read-only: it never logs in to a venue or places orders. "
-    "Probabilities come from public forecasts, past errors and past prices; quotes are a snapshot. Check the live "
-    "order book and the contract rules before acting."
-)
-SETTLEMENT_NOTES = {
-    "kalshi": [
-        "Kalshi settles on The Weather Company's value for the NWS climate station in the rules (e.g. CLINYC = Central Park). It normally matches the NWS climate report.",
-        "The day is local STANDARD time all year: during daylight saving time it runs 1:00 AM to 12:59 AM local clock time.",
-        "The official high/low comes from continuous readings, so it can beat the highest hourly report by 1-2°F; Caelum measures that gap per station.",
-    ],
-    "polymarket": [
-        "Polymarket settles on the highest/lowest temperature in ROUTINE METAR reports (SPECI excluded) at the airport in the rules, on the local calendar date including DST.",
-        "Each report's T-group (tenths °C) is converted and rounded half up to whole °F or °C. This is a different station and rule from Kalshi even in the same city.",
-    ],
-}
 STALE_MINUTES = 75
 NWS_DISAGREE_F = 2.5
 UNCALIBRATED = LeadFit(Blend({m: 1 / len(MODELS) for m in MODELS}, {}), DEFAULT_ERROR, 0, None, {})
+
+
+@dataclass
+class Context:
+    stacking: dict = field(default_factory=dict)
+    trust: dict = field(default_factory=dict)
 
 
 class Caelum:
@@ -156,12 +148,11 @@ class Caelum:
             "errors": errors,
         }
 
-    # ------------------------------------------------------------------ scanning
+    # ------------------------------------------------------------------ decision support
 
-    def scan(self, day: str = "all", kind: str = "all", cities: list[str] | None = None, min_edge: float = 0.02,
-             tier: str | None = None, sort: str = "tier", limit: int = 15, build: bool = True,
-             venues: tuple[str, ...] = ("kalshi", "polymarket")) -> dict:
-        """Rank contract sides across all open temperature events on both venues."""
+    def assess(self, day: str = "all", kind: str = "all", cities: list[str] | None = None, build: bool = True,
+               venues: tuple[str, ...] = ("kalshi", "polymarket")) -> tuple[list[dict], list[str]]:
+        """One summary row per open event: phase, value so far, decided brackets, forecast vs market."""
         now = utc_now()
         wanted = {c.lower() for c in cities} if cities else None
         pairs, errors = self.open_events(venues)
@@ -170,11 +161,10 @@ class Caelum:
             if (kind == "all" or e.kind == kind) and _day_matches(e, day, now, self) and (wanted is None or _city_match(e, city, wanted))
         ]
         targets, cal_errors = self._targets(pairs, build)
-        ctx = self.context()
         live = self._live_context([t.station for t in targets.values()], now)
         errors += live["errors"] + cal_errors
-
-        scored: list[Opportunity] = []
+        stacking = self.context().stacking
+        rows = []
         for event, city in pairs:
             target = targets.get((event.venue, event.station, event.spec.id))
             if target is None:
@@ -185,78 +175,150 @@ class Caelum:
             except (ValueError, ProviderError) as error:
                 errors.append(f"{event.event_ticker}: {error}")
                 continue
-            scored += score_event(event, city, dist, mode, hour, cal, warnings, ctx, track=info.get("track"))
+            brackets = brief.bracket_rows(event, dist, mode, hour, info, stacking)
+            rows.append(brief.summary_row(event, city, brackets, info, mode, warnings))
+        return rows, errors
 
-        picked = rank(scored, min_edge, tier, sort, limit)
-        return {
-            "generated_at": now.isoformat(),
-            "disclaimer": DISCLAIMER,
-            "summary": {
-                "events_scanned": len(pairs),
-                "by_venue": {v: sum(1 for e, _ in pairs if e.venue == v) for v in venues},
-                "sides_scored": len(scored),
-                "shown": len(picked),
-                "proven": sum(1 for o in scored if o.tier == "proven" and o.edge >= min_edge),
-                "locks": sum(1 for o in scored if o.tier == "lock" and o.edge >= min_edge),
-                "positive_edge": sum(1 for o in scored if o.edge > 0),
-                "market_aware": bool(ctx.stacking),
-            },
-            "opportunities": [o.to_dict() for o in picked],
-            "how_to_read": "probability is market-aware when a price backtest exists. edge = probability - ask - fee per $1 contract. "
-                           "'proven' = this kind of idea made money at real past prices (90% CI above zero). Run analyze_event before acting.",
-            "errors": errors[:20],
+    def screen(self, day: str = "all", kind: str = "all", cities: list[str] | None = None, sort: str = "difference",
+               limit: int = 25, build: bool = True, venues: tuple[str, ...] = ("kalshi", "polymarket")) -> dict:
+        """A neutral overview of open markets, to choose which ones to brief. No recommendations."""
+        rows, errors = self.assess(day, kind, cities, build, venues)
+        keys = {
+            "difference": lambda r: -abs((r["largest_difference"] or {}).get("forecast", 0) - ((r["largest_difference"] or {}).get("market") or 0)),
+            "closing": lambda r: r["hours_left"] if r["hours_left"] is not None else 1e9,
+            "volume": lambda r: -r["volume"],
+            "decided": lambda r: -r["decided_brackets"] / max(1, r["brackets"]),
         }
+        rows.sort(key=keys.get(sort, keys["difference"]))
+        shown = [{k: v for k, v in r.items() if k != "probabilities"} for r in rows[:limit]]
+        return {"generated_at": utc_now().isoformat(), "disclaimer": brief.DISCLAIMER, "events": len(rows),
+                "sorted_by": sort, "markets": shown,
+                "next_step": "Call decision_brief on any market to see its settlement rules, state, forecast vs market, trust and risks.",
+                "errors": errors[:20]}
 
-    def analyze(self, ref: str) -> dict:
-        """Everything Caelum knows about one event (Kalshi ticker or Polymarket slug)."""
+    def brief(self, ref: str) -> dict:
+        """Everything an agent needs to reason about one market (Kalshi ticker or Polymarket slug)."""
         now = utc_now()
-        ref = ref.strip()
-        if "-temperature-" in ref.lower():
-            event, city = self.poly.event(ref.lower())
-            target = list(self.ensure_polymarket_targets([(event, city)]).values())[0]
-        else:
-            event = self.kalshi.event(ref.upper())
-            city = STATIONS[event.station].city
-            target = self.target_for(event)
+        event, city, target = self._resolve(ref)
         cal = self.calibration(target, event.kind)
         live = self._live_context([target.station], now)
         dist, mode, hour, info, warnings = self._model_event(event, target, cal, live, now)
         ctx = self.context()
-        ideas = score_event(event, city, dist, mode, hour, cal, warnings, ctx, track=info.get("track"))
-        track = info.get("track", (None, 0))
-
-        ensemble = {}
-        try:
-            members = self.om.ensemble([target.station]).get(target.station.code, {})
-            values = [convert_f(v, event.unit) for v in (daily_extreme(s, target.station.tz, event.day, event.kind, basis=event.spec.basis) for s in members.values()) if v is not None]
-            if values:
-                ensemble = {"members": len(values), **{f"p{q}": round(float(np.percentile(values, q)), 1) for q in (10, 50, 90)},
-                            "note": "ECMWF + GFS ensembles at the station, raw (not bias-corrected). Context only."}
-        except ProviderError as error:
-            ensemble = {"error": str(error)}
-
-        nws = []
-        if target.station.icao.startswith("K"):
-            try:
-                nws = self.nws.forecast_periods(target.station)
-            except (ProviderError, KeyError) as error:
-                nws = [{"error": str(error)}]
-
+        rows = brief.bracket_rows(event, dist, mode, hour, info, ctx.stacking)
         return {
-            "generated_at": now.isoformat(), "disclaimer": DISCLAIMER,
-            "venue": event.venue, "event": event.event_ticker, "url": event.url, "city": city,
-            "station": {"id": target.station.icao, "name": target.station.name, "timezone": target.station.tz},
-            "settles_on": event.spec.id, "unit": event.unit, "kind": event.kind, "day": event.day.isoformat(),
-            "mode": mode, "warnings": warnings,
-            "distribution": dist.summary(),
-            "inputs": {k: v for k, v in info.items() if k != "track"},
-            "sides": [o.to_dict() for o in sorted(ideas, key=lambda o: -o.edge)],
-            "market_implied": market_distribution(event),
-            "ensemble": ensemble, "nws_forecast": nws,
-            "station_track_record": {"mode": mode, "confident_hit_rate": track[0], "confident_calls": track[1],
-                                     "details": cal.evaluation.get(mode) if cal else None},
-            "rules": event.rules[:1200], "settlement_notes": SETTLEMENT_NOTES[event.venue],
+            "generated_at": now.isoformat(), "disclaimer": brief.DISCLAIMER,
+            "venue": event.venue, "event": event.event_ticker, "city": city, "kind": event.kind, "day": event.day.isoformat(),
+            "settlement": brief.settlement_section(event, target, cal, now),
+            "state": brief.state_section(info, mode),
+            "outlook": brief.outlook_section(dist, info, self._ensemble(event, target), self._nws(target)),
+            "brackets": rows,
+            "market": {"total_volume": round(sum(b.volume for b in event.brackets)),
+                       "note": "market_probability = bracket midpoints rescaled to 100%; combined_probability = forecast and price "
+                               "combined by a model fitted on past prices (see trust)."},
+            "trust": brief.trust_section(cal, mode, hour, event.venue, ctx.trust),
+            "risks": brief.risk_section(event, target, cal, info, warnings, now),
+            "what_would_change": brief.changes_section(event, target, info, now),
+            "related_markets": self._related(event, city, target),
         }
+
+    def probability(self, ref: str, at_least: float | None = None, at_most: float | None = None) -> dict:
+        """Forecast and market probability that the settled value lands in [at_least, at_most]."""
+        if at_least is None and at_most is None:
+            raise ValueError("give at_least, at_most or both")
+        now = utc_now()
+        event, city, target = self._resolve(ref)
+        cal = self.calibration(target, event.kind)
+        dist, mode, _, info, _ = self._model_event(event, target, cal, self._live_context([target.station], now), now)
+        low = None if at_least is None else math.ceil(at_least)
+        high = None if at_most is None else math.floor(at_most)
+        implied = brief.market_implied(event)
+        exact, partial = 0.0, 0.0
+        for b in event.brackets:
+            p = implied.get(b.ticker, 0.0)
+            inside = (low is None or (b.low is not None and b.low >= low)) and (high is None or (b.high is not None and b.high <= high))
+            touches = (low is None or b.high is None or b.high >= low) and (high is None or b.low is None or b.low <= high)
+            exact += p if inside else 0.0
+            partial += p if touches else 0.0
+        return {"event": event.event_ticker, "unit": event.unit, "range": [low, high], "phase": mode,
+                "forecast_probability": round(dist.prob_range(low, high), 4),
+                "market_probability_range": [round(exact, 4), round(partial, 4)],
+                "note": "the market range is from bracket midpoints: low end counts brackets fully inside, high end any bracket touching",
+                "value_so_far": info.get("observed_so_far")}
+
+    def compare(self, ref_a: str, ref_b: str) -> dict:
+        """Are two markets the same bet? Settlement differences and the historical gap between their values."""
+        a, city_a, ta = self._resolve(ref_a)
+        b, city_b, tb = self._resolve(ref_b)
+        reasons = []
+        if ta.station.icao != tb.station.icao:
+            reasons.append(f"different stations: {ta.station.icao} ({ta.station.name}) vs {tb.station.icao} ({tb.station.name})")
+        if a.spec.truth != b.spec.truth:
+            reasons.append("different rules: NWS climate report (continuous sensor) vs most extreme routine METAR report")
+        if a.spec.basis != b.spec.basis:
+            reasons.append("different day windows: local standard time vs local calendar date (differs by an hour during daylight saving)")
+        if a.spec.unit != b.spec.unit:
+            reasons.append(f"different units: °{a.spec.unit} vs °{b.spec.unit}")
+        if a.kind != b.kind:
+            reasons.append(f"different quantities: daily {a.kind} vs daily {b.kind}")
+        if a.day != b.day:
+            reasons.append(f"different dates: {a.day} vs {b.day}")
+        out = {
+            "a": {"venue": a.venue, "event": a.event_ticker, "city": city_a, "station": ta.station.icao, "rule": a.spec.id},
+            "b": {"venue": b.venue, "event": b.event_ticker, "city": city_b, "station": tb.station.icao, "rule": b.spec.id},
+            "verdict": "SAME_BET" if not reasons else ("RELATED" if a.kind == b.kind and a.day == b.day and structure._km(ta.station, tb.station) <= 130 else "DIFFERENT"),
+            "differences": reasons,
+        }
+        cal_a, cal_b = self.store.load(ta.key, a.kind), self.store.load(tb.key, b.kind)
+        if cal_a and cal_b and cal_a.truth and cal_b.truth:
+            gap = structure._historical_gap(cal_a.truth, a.unit, cal_b.truth, b.unit, a.day)
+            if gap:
+                out["historical_gap_f"] = {"mean": round(gap[0], 2), "sd": round(gap[1], 2), "days": gap[2],
+                                           "meaning": "settled value of A minus B on the same date, within 45 days of this time of year"}
+        mean_a, mean_b = structure.implied_mean_f(a), structure.implied_mean_f(b)
+        if mean_a is not None and mean_b is not None:
+            out["market_implied_gap_f"] = round(mean_a - mean_b, 2)
+        check = structure._monotone(a, b) if ta.station.icao == tb.station.icao else {}
+        if check:
+            out["same_station_rule_check"] = check
+        return out
+
+    def base_rates(self, city: str, day: str | None = None, kind: str = "high", at_least: float | None = None,
+                   at_most: float | None = None, venue: str = "kalshi") -> dict:
+        """How often the settled value has landed where, around this time of year."""
+        station = _station(city)
+        target_day = _parse_day(day, day_of(station.tz, utc_now(), "local"))
+        values, source = [], ""
+        if venue == "kalshi" and station.code in STATIONS:
+            for year in range(target_day.year - 15, target_day.year + 1):
+                try:
+                    for d, report in self.obs.climate_reports(station, year).items():
+                        value = report.high if kind == "high" else report.low
+                        if value is not None and _within_days(d, target_day, 7) and d < target_day:
+                            values.append(value)
+                except ProviderError:
+                    continue
+            source, unit = "NWS climate reports, last 15 years", "F"
+        else:
+            spec_unit = "C" if venue == "polymarket" and not station.icao.startswith("K") else "F"
+            cal = self.store.load(Target(station, Spec("metar", "local", spec_unit)).key, kind)
+            for iso, value in (cal.truth or {}).items() if cal else []:
+                if _within_days(date.fromisoformat(iso), target_day, 7):
+                    values.append(value)
+            source, unit = "routine METAR extremes in Caelum's calibration history (about 400 days)", spec_unit
+        if not values:
+            raise ValueError(f"no history for {station.icao} {kind} (calibrate first: caelum calibrate)")
+        arr = np.array(values, dtype=float)
+        mask = np.ones_like(arr, dtype=bool)
+        if at_least is not None:
+            mask &= arr >= at_least
+        if at_most is not None:
+            mask &= arr <= at_most
+        return {"station": station.icao, "kind": kind, "around": target_day.isoformat(), "window": "+/- 7 days of the date each year",
+                "source": source, "unit": unit, "days": int(arr.size), "mean": round(float(arr.mean()), 1),
+                "p10": float(np.percentile(arr, 10)), "p50": float(np.percentile(arr, 50)), "p90": float(np.percentile(arr, 90)),
+                "lowest": float(arr.min()), "highest": float(arr.max()),
+                "share_in_range": None if at_least is None and at_most is None else round(float(mask.mean()), 4),
+                "range": [at_least, at_most]}
 
     def observations(self, city: str) -> dict:
         station = _station(city)
@@ -350,24 +412,73 @@ class Caelum:
         return pricebacktest.run(self, polymarket=polymarket)
 
     def backtest_report(self) -> dict:
-        return pricebacktest.load_report() or {"error": "no price backtest yet: run `caelum backtest` (or the run_backtest tool)"}
+        report = pricebacktest.load_report()
+        if not report:
+            return {"error": "no price backtest yet: run `caelum backtest` (or the run_backtest tool)"}
+        return {"trust": pricebacktest.load_trust(), "research": report}
 
-    def context(self) -> Context:
-        """Backtest outputs for the scanner, cached for a minute."""
+    def context(self) -> "Context":
+        """Price-backtest outputs (combined-probability model, trust statistics), cached for a minute."""
         import time
 
         if self._ctx_cache and time.monotonic() - self._ctx_cache[0] < 60:
             return self._ctx_cache[1]
-        stacking = pricebacktest.load_stacking()
-        ctx = Context(stacking.get("models", {}), pricebacktest.load_evidence(), stacking.get("maker_margin"))
+        ctx = Context(pricebacktest.load_stacking().get("models", {}), pricebacktest.load_trust())
         self._ctx_cache = (time.monotonic(), ctx)
         return ctx
 
     def structure(self, venues: tuple[str, ...] = ("kalshi", "polymarket")) -> dict:
         pairs, errors = self.open_events(venues)
-        return {"generated_at": utc_now().isoformat(), "disclaimer": DISCLAIMER, **structure.signals(self, pairs), "errors": errors[:10]}
+        return {"generated_at": utc_now().isoformat(), "disclaimer": brief.DISCLAIMER, **structure.signals(self, pairs), "errors": errors[:10]}
 
     # ------------------------------------------------------------------ internals
+
+    def _resolve(self, ref: str) -> tuple[Event, str, Target]:
+        ref = ref.strip()
+        if "-temperature-" in ref.lower():
+            event, city = self.poly.event(ref.lower())
+            targets = self.ensure_polymarket_targets([(event, city)])
+            return event, city, targets[(event.station, event.spec.id)]
+        event = self.kalshi.event(ref.upper())
+        return event, STATIONS[event.station].city, self.target_for(event)
+
+    def _ensemble(self, event: Event, target: Target) -> dict:
+        try:
+            members = self.om.ensemble([target.station]).get(target.station.code, {})
+        except ProviderError as error:
+            return {"error": str(error)}
+        values = [convert_f(v, event.unit) for v in (daily_extreme(s, target.station.tz, event.day, event.kind, basis=event.spec.basis) for s in members.values()) if v is not None]
+        if not values:
+            return {}
+        return {"members": len(values), **{f"p{q}": round(float(np.percentile(values, q)), 1) for q in (10, 50, 90)},
+                "note": "ECMWF + GFS ensembles at the station, raw (not bias-corrected)."}
+
+    def _nws(self, target: Target) -> list:
+        if not target.station.icao.startswith("K"):
+            return []
+        try:
+            return self.nws.forecast_periods(target.station)
+        except (ProviderError, KeyError) as error:
+            return [{"error": str(error)}]
+
+    def _related(self, event: Event, city: str, target: Target) -> list[dict]:
+        """Open markets on the same date and quantity at the same or a nearby station (often a different bet)."""
+        try:
+            pairs, _ = self.open_events()
+        except ProviderError:
+            return []
+        out = []
+        for other, other_city in pairs:
+            if other.event_ticker == event.event_ticker or other.day != event.day or other.kind != event.kind:
+                continue
+            station = STATIONS.get(other.station) if other.venue == "kalshi" else get_station(other.station)
+            if station is None:
+                continue
+            km = structure._km(target.station, station)
+            if km <= 130:
+                out.append({"venue": other.venue, "event": other.event_ticker, "city": other_city, "station": station.icao,
+                            "same_station": station.icao == target.station.icao, "distance_km": round(km), "rule": other.spec.id})
+        return out
 
     def _targets(self, pairs: list[tuple[Event, str]], build: bool) -> tuple[dict, list[str]]:
         targets: dict[tuple[str, str, str], Target] = {}
@@ -541,6 +652,11 @@ def _station(city: str | None) -> Station:
     if station is None:
         raise ValueError(f"unknown city or station '{city}'. Known: " + ", ".join(sorted({s.city for s in all_known()})))
     return station
+
+
+def _within_days(d: date, target: date, days: int) -> bool:
+    offset = abs((d.timetuple().tm_yday - target.timetuple().tm_yday + 182) % 365 - 182)
+    return offset <= days
 
 
 def _parse_day(text: str | None, today: date) -> date:

@@ -71,7 +71,7 @@ class OpenMeteo:
     def _params(self, params: dict) -> dict:
         return {**params, "apikey": self.api_key} if self.api_key else params
 
-    def hourly_forecasts(self, stations: list[Station], past_days: int = 1, forecast_days: int = 3) -> dict[str, dict[str, Series]]:
+    def hourly_forecasts(self, stations: list[Station], past_days: int = 1, forecast_days: int = 4) -> dict[str, dict[str, Series]]:
         """{station code: {model: hourly series}}, 40 stations per request."""
         out: dict[str, dict[str, Series]] = {}
         unique = sorted({s.code: s for s in stations}.values(), key=lambda s: s.code)

@@ -13,7 +13,7 @@ from caelum.climate import climate_day_of, day_window, hours_left, in_unit, roun
 from caelum.connect import connect
 from caelum.markets import KALSHI_FEES, Bracket, Event, Fees, Spec
 from caelum.model import DEFAULT_ERROR, DEFAULT_PEAK_EXCESS, ErrorModel, conditioned_distribution, forecast_distribution, peak_excess_pmf, rest_of_day_extreme
-from caelum.scanner import Context, maker_quote, rank, score_event
+from caelum import brief
 from caelum.sources.kalshi import event_day, parse_bracket, taker_fee
 from caelum.sources.observations import Observations, is_routine, metar_temp_c
 from caelum.sources.polymarket import parse_event, parse_range, winning_bracket
@@ -193,49 +193,55 @@ def test_confident_rate_uses_the_matching_hour():
     assert cal.confident_rate("intraday", 0.5) == (0.96, 80)  # before the first checkpoint: judged like a day-ahead call
 
 
-# ---------------------------------------------------------------- scanner
+# ---------------------------------------------------------------- briefs
 
 
-def _event(yes_ask=0.90, no_ask=0.12, yes_bid=0.88, volume=500, venue="kalshi"):
-    bracket = Bracket("T-B59.5", "59-60°F", 59, 60, yes_bid, yes_ask, 1 - yes_ask, no_ask, 100, 100, volume)
-    return Event(venue, "KXHIGHNY-26NOV30", "KXHIGHNY", "high", "NYC", date(2026, 11, 30), "", "", brackets=[bracket])
+def _event(yes_ask=0.90, yes_bid=0.88, volume=500, venue="kalshi"):
+    brackets = [Bracket("LOW", "56°F or below", None, 56, 0.02, 0.03, 0.97, 0.98, 100, 100, volume),
+                Bracket("MID", "57-58°F", 57, 58, yes_bid, yes_ask, round(1 - yes_ask, 2), round(1 - yes_bid, 2), 100, 100, volume),
+                Bracket("HIGH", "59°F or above", 59, None, 0.05, 0.07, 0.93, 0.95, 100, 100, volume)]
+    return Event(venue, "KXHIGHNY-26NOV30", "KXHIGHNY", "high", "NYC", date(2026, 11, 30), "", "rules", brackets=brackets)
 
 
-def _calibration(rate=0.99, n=200):
-    return StationCalibration("NYC", "high", datetime.now(UTC).isoformat(), {}, {}, {"next_day": {"confident": {"rate": rate, "n": n}}})
+def test_market_implied_rescales_midpoints():
+    implied = brief.market_implied(_event())
+    assert sum(implied.values()) == pytest.approx(1.0) and implied["MID"] > implied["HIGH"] > implied["LOW"]
 
 
-def test_edge_is_probability_minus_ask_minus_fee_and_lock_needs_evidence():
-    dist = forecast_distribution(59.5, SHARP, None)
-    yes = next(o for o in score_event(_event(), "NYC", dist, "next_day", None, _calibration(), []) if o.side == "YES")
-    assert yes.edge == pytest.approx(yes.probability - 0.90 - taker_fee(0.90), abs=1e-4) and yes.tier == "lock"
-    thin = score_event(_event(), "NYC", dist, "next_day", None, _calibration(n=5), [])
-    stale = score_event(_event(), "NYC", dist, "next_day", None, _calibration(), ["latest observation is 120 minutes old"])
-    assert all(o.tier != "lock" for o in thin + stale)
+def test_bracket_states_follow_what_is_already_known():
+    observed = conditioned_distribution("high", 58, {0: 1.0}, 50.0, DEFAULT_ERROR, None, 0.4)  # METAR rule, high so far 58
+    rows = {r["ticker"]: r for r in brief.bracket_rows(_event(), observed, "intraday", 20, {}, {})}
+    assert rows["LOW"]["state"] == "impossible" and rows["MID"]["state"] == "open"
+    settled = {r["ticker"]: r["state"] for r in brief.bracket_rows(_event(), observed, "reported", None, {"final_climate_report": 58}, {})}
+    assert settled == {"LOW": "settled_no", "MID": "settled_yes", "HIGH": "settled_no"}
 
 
-def test_market_aware_probability_and_proven_tier():
-    dist = forecast_distribution(59.5, SHARP, None)
+def test_combined_probability_uses_the_fitted_model_only():
+    dist = forecast_distribution(57.5, SHARP, None)
     stacking = {"kalshi:next_day": {"intercept": 0.0, "coef_model": 0.5, "coef_market": 0.5}}
-    evidence = [{"venue": "kalshi", "mode": "next_day", "hour": 10, "price_bucket": "(0.25, 0.5]", "edge_bucket": "(0.2, 1.0]",
-                 "trades": 80, "win_rate": 0.7, "roi": 0.3, "roi_90ci": [0.1, 0.5]}]
-    ideas = score_event(_event(yes_ask=0.30, yes_bid=0.28, no_ask=0.72), "NYC", dist, "next_day", 16, _calibration(), [], Context(stacking, evidence))
-    yes = next(o for o in ideas if o.side == "YES")
-    assert 0.29 < yes.probability < yes.model_probability  # pulled toward the market
-    assert yes.tier == "proven" and yes.evidence["trades"] == 80
-    assert any("disagreement" in w for w in yes.warnings)
+    rows = {r["ticker"]: r for r in brief.bracket_rows(_event(yes_ask=0.30, yes_bid=0.28), dist, "next_day", 16, {}, stacking)}
+    assert 0.29 < rows["MID"]["combined_probability"] < rows["MID"]["forecast_probability"]
+    assert rows["MID"]["difference"] == pytest.approx(rows["MID"]["forecast_probability"] - rows["MID"]["market_probability"], abs=1e-4)
+    plain = brief.bracket_rows(_event(), dist, "next_day", 16, {}, {})
+    assert all(r["combined_probability"] is None for r in plain)
 
 
-def test_maker_quote_improves_the_book_without_crossing():
-    assert maker_quote(0.60, 0.40, 0.55, 0.04) is None  # would cross the ask
-    assert maker_quote(0.60, 0.40, 0.70, 0.04)["bid"] == 0.56
-    assert maker_quote(0.42, 0.40, 0.70, 0.04) is None
+def test_summary_row_and_rules_hash():
+    dist = forecast_distribution(57.5, SHARP, None)
+    rows = brief.bracket_rows(_event(), dist, "next_day", 16, {}, {})
+    row = brief.summary_row(_event(), "New York City", rows, {"hours_left_in_day": 30}, "next_day", [])
+    assert row["forecast_most_likely"]["bracket"] == "57-58°F" and row["decided_brackets"] == 0
+    changed = _event()
+    changed.rules = "edited rules"
+    assert brief.rules_hash(changed) != row["rules_hash"]
 
 
-def test_rank_filters_and_orders():
-    ideas = score_event(_event(yes_ask=0.10, yes_bid=0.08, no_ask=0.92), "NYC", forecast_distribution(59.5, DEFAULT_ERROR, None), "next_day", None, None, [])
-    picked = rank(ideas, 0.0, None, "edge", 10)
-    assert [o.rank for o in picked] == list(range(1, len(picked) + 1)) and all(o.edge >= 0 for o in picked)
+def test_risks_flag_thin_markets_and_settlement_quirks():
+    from caelum.calibration import Target
+
+    risks = brief.risk_section(_event(volume=10), Target(STATIONS["NYC"], Spec("cli", "lst", "F")), None, {}, ["stale"], datetime.now(UTC))
+    kinds = {r["risk"] for r in risks}
+    assert {"data", "settlement source", "liquidity"} <= kinds
 
 
 # ---------------------------------------------------------------- structure
@@ -305,12 +311,14 @@ def test_taker_and_maker_accounting():
     assert (makers["fee"] == 0).all() and ((makers["price"] > 0) & (makers["price"] < 1)).all()
 
 
-def test_evidence_lookup_matches_bucket_and_hour():
-    evidence = [{"venue": "kalshi", "mode": "intraday", "hour": 13, "price_bucket": "(0.25, 0.5]", "edge_bucket": "(0.05, 0.1]", "trades": 40},
-                {"venue": "kalshi", "mode": "intraday", "hour": 19, "price_bucket": "(0.25, 0.5]", "edge_bucket": "(0.05, 0.1]", "trades": 50}]
-    assert pb.find_evidence(evidence, "kalshi", "intraday", 15.0, 0.40, 0.07)["hour"] == 13
-    assert pb.find_evidence(evidence, "kalshi", "intraday", 20.0, 0.40, 0.07)["hour"] == 19
-    assert pb.find_evidence(evidence, "polymarket", "intraday", 15.0, 0.40, 0.07) is None
+def test_trust_stats_report_who_was_closer():
+    df = _samples(informative=True)
+    _, stacking = pb.fit_stacking(df)
+    trust = pb.trust_stats(df, stacking)
+    group = trust["groups"]["kalshi:next_day"]
+    assert group["log_loss"]["forecast"] < group["log_loss"]["market"]  # the synthetic forecast is the better guide
+    assert group["when_they_disagree"] and 0 <= group["when_they_disagree"][0]["forecast_closer"] <= 1
+    assert "combined_out_of_sample" in group["log_loss"]
 
 
 # ---------------------------------------------------------------- observations
@@ -335,23 +343,32 @@ def test_day_observations_respect_the_window_and_routine_rule():
 
 class _FakeEngine:
     def __init__(self):
+        base = {"venue": "kalshi", "event": "E", "city": "NYC", "kind": "high", "day": "2026-11-30", "preliminary_report": None,
+                "final_report": None, "rules_hash": "a"}
         self.rounds = [
-            [{"ticker": "T1", "side": "YES", "probability": 0.40, "ask": 0.40, "edge": -0.02, "venue": "kalshi", "event": "E", "bracket": "b", "tier": "lean", "evidence": None, "url": ""}],
-            [{"ticker": "T1", "side": "YES", "probability": 0.60, "ask": 0.42, "edge": 0.16, "venue": "kalshi", "event": "E", "bracket": "b", "tier": "strong", "evidence": None, "url": ""}],
+            [{**base, "latest_report": "t1", "value_so_far": 50, "probabilities": {"T1": (0.40, 0.40, "open"), "T2": (0.3, 0.3, "open")}}],
+            [{**base, "latest_report": "t2", "value_so_far": 58, "final_report": 58, "rules_hash": "b",
+              "probabilities": {"T1": (0.60, 0.42, "open"), "T2": (0.0, 0.3, "impossible")}}],
         ]
 
-    def scan(self, **kwargs):
-        return {"opportunities": self.rounds.pop(0)}
+    def assess(self, **kwargs):
+        return self.rounds.pop(0), []
 
     def open_events(self, venues):
         return [], []
 
 
-def test_watcher_flags_information_ahead_of_price():
-    watcher = Watcher(_FakeEngine(), min_edge=0.03, min_jump=0.08)
+def test_watcher_emits_factual_events():
+    watcher = Watcher(_FakeEngine())
     assert watcher.tick() == []
-    alerts = watcher.tick()
-    assert alerts and alerts[0]["type"] == "info_ahead_of_price"
+    types = {e["type"] for e in watcher.tick()}
+    assert {"new_report", "climate_report", "rules_changed", "bracket_decided", "forecast_moved"} <= types
+
+
+def test_within_days_wraps_the_year():
+    from caelum.engine import _within_days
+
+    assert _within_days(date(2025, 12, 30), date(2026, 1, 3), 7) and not _within_days(date(2025, 6, 1), date(2026, 1, 3), 7)
 
 
 # ---------------------------------------------------------------- connect and MCP
@@ -366,9 +383,11 @@ def test_connect_codex_is_idempotent_and_backs_up(tmp_path):
     assert 'model = "x"' in config.read_text() and "[mcp_servers.caelum]" in config.read_text()
 
 
-def test_connect_cursor_print_only_changes_nothing(tmp_path):
-    assert connect("cursor", print_only=True, home=tmp_path)["action"] == "would_add"
-    assert not (tmp_path / ".cursor" / "mcp.json").exists()
+def test_connect_rejects_unsupported_agents(tmp_path):
+    from caelum.connect import ConnectError
+
+    with pytest.raises(ConnectError):
+        connect("cursor", home=tmp_path)
 
 
 def test_mcp_server_surface():
@@ -379,10 +398,11 @@ def test_mcp_server_surface():
 
     tools, prompts = anyio.run(listing)
     names = {t.name for t in tools}
-    assert {"scan_opportunities", "analyze_event", "structure_signals", "backtest_report", "run_backtest", "start_watch", "get_alerts",
-            "get_observations", "get_forecasts", "track_record", "list_markets", "status"} <= names
+    assert {"screen_markets", "decision_brief", "probability", "compare_markets", "base_rates", "structure_signals", "trust_report",
+            "run_backtest", "start_watch", "get_events", "get_observations", "get_forecasts", "track_record", "list_markets", "status"} <= names
+    assert not any(word in n for n in names for word in ("opportunit", "scan", "edge"))
     assert all(t.annotations.read_only_hint for t in tools if t.name not in ("run_backtest", "start_watch", "status"))
-    assert {p.name for p in prompts} == {"scout", "skeptic", "settlement_check"}
+    assert {p.name for p in prompts} == {"decide", "skeptic", "settlement_check"}
 
 
 # ---------------------------------------------------------------- efficiency
