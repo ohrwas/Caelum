@@ -365,6 +365,28 @@ def test_watcher_emits_factual_events():
     assert {"new_report", "climate_report", "rules_changed", "bracket_decided", "forecast_moved"} <= types
 
 
+def test_watcher_ignores_special_reports_that_change_nothing():
+    engine = _FakeEngine()
+    for row in engine.rounds[1]:
+        row.update({"value_so_far": 50, "latest_routine": False, "final_report": None, "rules_hash": "a"})
+    watcher = Watcher(engine)
+    watcher.tick()
+    assert "new_report" not in {e["type"] for e in watcher.tick()}
+
+
+def test_screen_rejects_unknown_sort_before_fetching():
+    from caelum.engine import Caelum
+
+    with pytest.raises(ValueError, match="unknown sort 'bogus'"):
+        Caelum().screen(sort="bogus")
+
+
+def test_finished_day_reads_as_day_over():
+    assert brief.phase_key("intraday", {"hours_left_in_day": 0}) == "day_over"
+    assert brief.phase_key("intraday", {"hours_left_in_day": 3.5}) == "intraday"
+    assert brief.phase_label("intraday", {"hours_left_in_day": 0}) == "day over, waiting for the official value"
+
+
 def test_within_days_wraps_the_year():
     from caelum.engine import _within_days
 

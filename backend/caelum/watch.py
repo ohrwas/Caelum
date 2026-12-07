@@ -1,7 +1,7 @@
 """`caelum watch`: re-assess open markets on a timer and emit factual events.
 
 Events (one JSON object each):
-- new_report         a station published a new report; includes the value so far
+- new_report         a new routine report, or a special report that moved the value so far
 - bracket_decided    a bracket became impossible, certain or settled
 - climate_report     a preliminary or final NWS climate report appeared (Kalshi stations)
 - forecast_moved     a bracket's forecast probability moved 15+ points
@@ -46,7 +46,9 @@ class Watcher:
             if prev is None or self.ticks == 0:
                 continue
             base = {"at": now, "venue": row["venue"], "event": row["event"], "city": row["city"], "kind": row["kind"], "day": row["day"]}
-            if row["latest_report"] and row["latest_report"] != prev["latest_report"]:
+            changed = row["value_so_far"] != prev["value_so_far"]
+            if row["latest_report"] and row["latest_report"] != prev["latest_report"] and (row.get("latest_routine", True) or changed):
+                # A special report that leaves the value unchanged is noise; routine reports always count.
                 raised.append({**base, "type": "new_report", "value_so_far": row["value_so_far"], "previous_value": prev["value_so_far"],
                                "report_time": row["latest_report"]})
             for key, label in (("preliminary_report", "preliminary"), ("final_report", "final")):
