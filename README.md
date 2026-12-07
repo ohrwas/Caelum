@@ -78,7 +78,7 @@ Every command accepts `--json`.
 | Open-Meteo | Hourly forecasts from 9 models (ECMWF, GFS, ICON, GEM, NBM, HRRR, UKMO, JMA, Meteo-France); archived 1- and 2-day-old runs; 82-member ensembles |
 | aviationweather.gov | Live METAR reports at each settlement station |
 | Iowa Environmental Mesonet | Worldwide METAR archive; NWS climate reports (Kalshi's settlement values) |
-| NWS API | 5-minute station readings (about 1 h behind) used as hard bounds on the official value; forecasters' outlook (shown, and a risk flag when it disagrees) |
+| NWS API | 5-minute station readings (published 1-3 h late) used as hard bounds on the official value; forecasters' outlook (shown, and a risk flag when it disagrees) |
 
 ## How settlement works
 
@@ -131,7 +131,7 @@ What this means for a decision:
 ## Limits
 
 - **Unseen readings.** Kalshi's official value uses continuous sensor readings.
-  - Caelum bounds it with the NWS's free 5-minute readings, but those run about an hour behind and come in whole °C.
+  - Caelum bounds it with the NWS's free 5-minute readings, but those are published 1-3 h late and come in whole °C. Each brief shows how old the latest one is.
   - Some stations, such as Central Park, publish none.
   - So late on the day the market may still know more.
 - **Polymarket history** has last prices only, so its market view in the backtest is approximate.

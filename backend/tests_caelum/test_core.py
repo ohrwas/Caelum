@@ -397,7 +397,7 @@ def test_five_minute_readings_bound_the_official_value():
     live = {"five_minute": {"KSEA": readings}}
     high = Caelum()._five_minute_extreme(STATIONS["SEA"], start, end, "high", live)
     low = Caelum()._five_minute_extreme(STATIONS["SEA"], start, end, "low", live)
-    assert high["bound_f"] == 44 and high["readings"] == 1
+    assert high["bound_f"] == 44 and high["readings"] == 1 and high["age_minutes"] > 0 and "1-3 h late" in high["meaning"]
     assert low["bound_f"] == 43  # the exact 43 °F METAR is lower than the 7 °C reading's ceiling (45.5 -> 46)
     assert Caelum()._five_minute_extreme(STATIONS["SEA"], start, end, "high", {"five_minute": {"KSEA": [readings[1]]}}) is None
 

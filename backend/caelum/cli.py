@@ -81,7 +81,10 @@ def _short_risk(risk: dict) -> str | None:
     if kind in ("settlement source", "report rules"):
         return None
     if kind == "unseen readings":
-        return "5-min data runs ~1 h behind; the market may know the last hour" if "Caelum uses" in detail else "no free 5-min data here; the market may know more"
+        if "5-minute reading is from" in detail:
+            age = detail.split("(")[1].split(" ago")[0]
+            return f"5-min data is {age} old; the market may know about readings since"
+        return "no free 5-min data here; the market may know more"
     if kind == "forecast uncertainty":
         return "models disagree more than usual today"
     if kind == "day window":
@@ -113,7 +116,7 @@ def _render_brief(d: dict) -> None:
         five = st.get("five_minute_readings")
         if five:
             sign = ">=" if d["kind"] == "high" else "<="
-            now += f", 5-min data says {sign}{five['bound_f']}{unit}"
+            now += f", 5-min data to {five['latest_local']} says {sign}{five['bound_f']}{unit}"
         if st.get("preliminary_climate_report") is not None:
             now += f", preliminary report {st['preliminary_climate_report']}{unit}"
     typer.echo(f"Now:      {now}")
@@ -170,7 +173,8 @@ def _render_brief(d: dict) -> None:
 
     different = [r for r in d["related_markets"] if r["venue"] != d["venue"]]
     for r in different[:1]:
-        typer.echo(f"Related:  {r['event']} uses {r['station']}, a different bet (caelum compare)")
+        how = "same station, different rule" if r["same_station"] else f"{r['station']}, {r['distance_km']} km away"
+        typer.echo(f"Related:  {r['event']} ({how}: a different bet, see caelum compare)")
     typer.echo("\nNot advice. --json for the full brief.")
 
 

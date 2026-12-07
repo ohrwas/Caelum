@@ -175,9 +175,12 @@ def risk_section(event: Event, target: Target, cal: StationCalibration | None, i
     station, spec = target.station, event.spec
     risks = [{"risk": "data", "detail": w} for w in warnings]
     if spec.truth == "cli" and info.get("observed_so_far") is not None and "final_climate_report" not in info:
-        if info.get("five_minute_readings"):
-            detail = ("The official value uses continuous sensor readings. Caelum uses the NWS 5-minute readings, which run about "
-                      "an hour behind, so the last hour may hold a higher/lower reading the market already knows about.")
+        five = info.get("five_minute_readings")
+        if five:
+            hours = five["age_minutes"] / 60
+            detail = (f"The official value uses continuous sensor readings. Caelum's latest NWS 5-minute reading is from "
+                      f"{five['latest_local']} local ({hours:.1f} h ago; the NWS publishes them 1-3 h late), so the time since "
+                      f"may hold a higher/lower reading the market already knows about.")
         else:
             detail = ("The official value uses continuous sensor readings. This station publishes no free 5-minute readings, so a "
                       "market pricing values beyond the hourly reports may already know about a higher/lower reading.")

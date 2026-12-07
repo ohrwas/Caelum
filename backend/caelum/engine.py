@@ -3,6 +3,7 @@
 import json
 import sys
 from dataclasses import dataclass, field
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
@@ -547,8 +548,12 @@ class Caelum:
             return round_half_up(c_to_f(c - 0.5)) if kind == "high" else round_half_up(c_to_f(c + 0.5))
         bounds = [bound(c, whole) for _, c, whole in readings]
         value = max(bounds) if kind == "high" else min(bounds)
-        return {"bound_f": value, "readings": len(five), "latest": five[-1][0].isoformat(),
-                "meaning": f"official {kind} is {'at least' if kind == 'high' else 'at most'} {value}°F from NWS 5-minute readings (about 1 h behind)"}
+        latest = five[-1][0]
+        age = round((utc_now() - latest).total_seconds() / 60)
+        local = latest.astimezone(ZoneInfo(station.tz)).strftime("%-I:%M %p")
+        return {"bound_f": value, "readings": len(five), "latest": latest.isoformat(), "latest_local": local, "age_minutes": age,
+                "meaning": f"official {kind} is {'at least' if kind == 'high' else 'at most'} {value}°F from NWS 5-minute readings "
+                           f"through {local} local ({_age(age)} old); the NWS publishes them 1-3 h late"}
 
     def _nws_highs(self, station: Station) -> dict:
         try:
@@ -690,6 +695,10 @@ def _station(city: str | None) -> Station:
     if station is None:
         raise ValueError(f"unknown city or station '{city}'. Known: " + ", ".join(sorted({s.city for s in all_known()})))
     return station
+
+
+def _age(minutes: int) -> str:
+    return f"{minutes} min" if minutes < 90 else f"{minutes / 60:.1f} h"
 
 
 def _within_days(d: date, target: date, days: int) -> bool:

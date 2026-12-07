@@ -43,7 +43,7 @@ class Nws:
         """Recent station observations from the NWS API as (UTC time, °C, whole_degrees?).
 
         Besides the hourly METARs, most airport ASOS stations publish 5-minute readings here
-        (about an hour behind, free, no key). Those come in whole °C, so each reading only
+        (published 1-3 hours late, free, no key). Those come in whole °C, so each reading only
         bounds the true temperature to +/-0.5 °C.
         """
         data = self.http.get_json(
