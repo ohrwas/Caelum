@@ -1,6 +1,7 @@
 """`caelum` command line (built with Typer). Every command can print JSON with --json."""
 
 import json
+from datetime import datetime
 from typing import Optional
 
 import typer
@@ -68,50 +69,103 @@ def screen(
 
 
 @app.command()
-def brief(market: str, as_json: bool = typer.Option(False, "--json")):
-    """Decision brief for one market: Kalshi ticker (KXHIGHNY-26DEC07) or Polymarket slug."""
+def brief(market: str, as_json: bool = typer.Option(False, "--json", help="Full brief (what agents get)")):
+    """Short decision brief for one market: Kalshi ticker (KXHIGHNY-26DEC07) or Polymarket slug."""
     data = _engine().brief(market)
+    _emit(data, as_json, _render_brief)
 
-    def render(d):
-        s, st, o = d["settlement"], d["state"], d["outlook"]
-        typer.echo(f"{d['venue']} {d['event']}  {d['city']} daily {d['kind']} on {d['day']}")
-        typer.echo(f"\nSETTLEMENT  {s['settles_on']}\n  station {s['station']['id']} ({s['station']['name']}); day runs {s['day_runs']}; {s['unit']}, {s['rounding']}")
-        if s.get("official_vs_hourly"):
-            typer.echo(f"  {s['official_vs_hourly']}")
-        typer.echo(f"\nSTATE  {st['phase']}; hours left {st.get('hours_left_in_day')}; value so far {st.get('observed_so_far')}"
-                   + (f"; preliminary report {st['preliminary_climate_report']}" if st.get("preliminary_climate_report") is not None else "")
-                   + (f"; FINAL report {st['final_climate_report']}" if st.get("final_climate_report") is not None else ""))
-        dist = o["distribution"]
-        typer.echo(f"\nOUTLOOK  most likely {dist['most_likely_f']}, 10-90% range {dist['p10_f']}-{dist['p90_f']}; blend {o['blend']}, model spread {o['model_spread']}"
-                   + (f"; NWS {o['nws_forecast_high_f']}" if o.get("nws_forecast_high_f") else ""))
-        typer.echo(f"\n  {'bracket':15} {'state':11} {'forecast':>8} {'market':>7} {'combined':>8}  bid/ask")
-        for b in d["brackets"]:
-            typer.echo(f"  {b['bracket'][:15]:15} {b['state']:11} {_pct(b['forecast_probability']):>8} {_pct(b['market_probability']):>7} {_pct(b['combined_probability']):>8}  {b['yes_bid']:.2f}/{b['yes_ask']:.2f}")
-        t = d["trust"]
-        if "forecast_at_this_station" in t:
-            f = t["forecast_at_this_station"]
-            typer.echo(f"\nTRUST  forecast here: mean abs error {f['mean_abs_error']}, 95%+ calls right {_pct(f['right'])} of {f['calls_at_95pct_or_more']}")
-        vs = t.get("forecast_vs_market", {})
-        if vs.get("reading"):
-            typer.echo(f"  vs market: {vs['reading']}")
-            for bucket in vs.get("when_they_disagree", []):
-                typer.echo(f"    disagree by {bucket['difference']}: market closer {_pct(bucket['market_closer'])}, forecast closer {_pct(bucket['forecast_closer'])} ({bucket['brackets']} brackets)")
-        elif vs.get("note"):
-            typer.echo(f"  vs market: {vs['note']}")
-        typer.echo("\nRISKS")
-        for r in d["risks"]:
-            typer.echo(f"  - [{r['risk']}] {r['detail']}")
-        typer.echo("\nWHAT WOULD CHANGE IT")
-        for c in d["what_would_change"]:
-            typer.echo(f"  - {c['what']}: {c['expected']}")
-        if d["related_markets"]:
-            typer.echo("\nRELATED (often a different bet; use `caelum compare`)")
-            for r in d["related_markets"]:
-                where = "same station" if r["same_station"] else f"{r['distance_km']} km away"
-                typer.echo(f"  - {r['venue']} {r['event']} at {r['station']} ({where}, {r['rule']})")
-        typer.echo("\n" + d["disclaimer"])
 
-    _emit(data, as_json, render)
+def _short_risk(risk: dict) -> str | None:
+    """One short line per risk for the terminal; the full text stays in --json."""
+    kind, detail = risk["risk"], risk["detail"]
+    if kind in ("settlement source", "report rules"):
+        return None
+    if kind == "unseen readings":
+        return "the market may see 5-minute readings Caelum can't"
+    if kind == "forecast uncertainty":
+        return "models disagree more than usual today"
+    if kind == "day window":
+        return "daylight saving: the day runs 1 AM to 1 AM local"
+    if kind == "liquidity" and detail.startswith("Thin"):
+        return "thin market; quotes may not fill"
+    if kind == "liquidity":
+        return detail.rstrip(".").replace("Wide spreads on", "wide spreads on")
+    return detail.rstrip(".")
+
+
+def _render_brief(d: dict) -> None:
+    s, st, o = d["settlement"], d["state"], d["outlook"]
+    venue = "Kalshi" if d["venue"] == "kalshi" else "Polymarket"
+    unit = s["unit"][-2:]
+    day = datetime.strptime(d["day"], "%Y-%m-%d").strftime("%b %-d")
+    typer.echo(f"{d['city']} daily {d['kind']}, {day}  ({venue} {d['event']})")
+
+    rule = "official NWS report" if d["venue"] == "kalshi" else "routine METAR reports"
+    window = "midnight to midnight" if " 00:00 to " in s["day_runs"] else "1 AM to 1 AM (standard time)"
+    typer.echo(f"Settles:  {rule} at {s['station']['name']} ({s['station']['id']}), {window} local, whole {unit}")
+
+    if st.get("final_climate_report") is not None:
+        now = f"settled at {st['final_climate_report']}{unit}"
+    elif st.get("observed_so_far") is None:
+        now = f"day not started ({st.get('hours_left_in_day', 0):.0f} h to go)"
+    else:
+        now = f"{st['observed_so_far']}{unit} so far, {st.get('hours_left_in_day', 0):.1f} h left"
+        if st.get("preliminary_climate_report") is not None:
+            now += f", preliminary report {st['preliminary_climate_report']}{unit}"
+    typer.echo(f"Now:      {now}")
+
+    dist = o["distribution"]
+    nws = f", NWS says {o['nws_forecast_high_f']}" if o.get("nws_forecast_high_f") else ""
+    typer.echo(f"Forecast: {dist['most_likely_f']}{unit} most likely (80% range {dist['p10_f']}-{dist['p90_f']}){nws}")
+
+    typer.echo("")
+    typer.echo(f"  {'bracket':14} {'forecast':>8} {'market':>7}")
+    decided = {"impossible": [], "settled_no": []}
+    for b in d["brackets"]:
+        f, m = b["forecast_probability"], b["market_probability"]
+        if b["state"] in decided:
+            decided[b["state"]].append(b["bracket"])
+            continue
+        if b["state"] == "open" and f < 0.01 and (m or 0) < 0.01:
+            continue  # nothing to see
+        mark = {"certain": "  locked in", "settled_yes": "  won"}.get(b["state"], "")
+        typer.echo(f"  {b['bracket'][:14]:14} {_pct(f):>8} {_pct(m):>7}{mark}")
+    out = decided["impossible"] + decided["settled_no"]
+    if out:
+        typer.echo(f"  ruled out: {', '.join(out)}")
+
+    vs = d["trust"].get("forecast_vs_market", {})
+    big = (vs.get("when_they_disagree") or [None])[-1]
+    if big:
+        closer = "market" if big["market_closer"] >= big["forecast_closer"] else "forecast"
+        rate = max(big["market_closer"], big["forecast_closer"])
+        approx = " (approx. past prices)" if d["venue"] == "polymarket" else ""
+        typer.echo(f"\nTrust:    when they disagree by {big['difference'].split('-')[0].rstrip('%')}+ points, the {closer} was closer {rate:.0%} of the time{approx}")
+    elif vs.get("note"):
+        typer.echo(f"\nTrust:    {vs['note']}")
+
+    watch = [_short_risk(r) for r in d["risks"]]
+    watch = [w for w in watch if w]
+    if s.get("official_vs_hourly"):
+        watch.insert(0, "official value often beats hourly reports by 1+ degree")
+    for line in watch[:3]:
+        typer.echo(f"Watch:    {line}")
+
+    nxt = []
+    for c in d["what_would_change"]:
+        if c["what"] == "next routine METAR report":
+            nxt.append(f"report {c['expected'].replace('about ', '~').replace(' local', '')}")
+        elif c["what"] == "settlement day ends (value final)":
+            nxt.append(f"day ends {c['expected'][-11:-6]}")
+        elif c["what"] == "final NWS climate report":
+            nxt.append("final report ~1 AM")
+    if nxt:
+        typer.echo("Next:     " + ", ".join(nxt[:3]))
+
+    different = [r for r in d["related_markets"] if r["venue"] != d["venue"]]
+    for r in different[:1]:
+        typer.echo(f"Related:  {r['event']} uses {r['station']}, a different bet (caelum compare)")
+    typer.echo("\nNot advice. --json for the full brief.")
 
 
 @app.command()
