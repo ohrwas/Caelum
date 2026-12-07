@@ -14,14 +14,16 @@ Read this file when changing the recommendation logic, adding an LLM, or asking 
 
 ## Caelum MCP server (how agents use this repo today)
 
-Agents never call an LLM API from this code. The user's own agent (Claude Code, Codex, Cursor) connects to
-`caelum mcp` and calls read-only tools; all AI reasoning runs on the user's subscription. The server sends
-instructions and three prompts (`scout`, `skeptic`, `settlement_check`) that tell agents to:
+Agents never call an LLM API from this code. The user's own agent (Claude Code, Codex) connects to
+`caelum mcp` and calls read-only tools; all reasoning runs on the user's subscription. Caelum supplies facts,
+forecasts and their measured reliability; it never recommends a trade. The server's instructions and prompts
+(`decide`, `skeptic`, `settlement_check`) tell agents to:
 
-- start with `scan_opportunities`, then `analyze_event` before recommending anything;
-- quote edge, tier, backtested hit rate and every warning;
-- treat a large gap with a liquid market as a likely model blind spot;
-- never present output as financial advice.
+- start with `screen_markets`, then `decision_brief` on each market of interest, and `compare_markets` before
+  treating two markets as the same bet;
+- quote the trust section (how forecast and market have each performed in this situation) and every risk;
+- say plainly when the market has historically been the better guide;
+- present trade-offs and open questions, never a recommendation, and never present output as financial advice.
 
 ## If an LLM is added later
 

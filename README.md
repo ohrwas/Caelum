@@ -1,10 +1,16 @@
 # Caelum
 
-Read-only scanner and MCP server for Kalshi daily high/low temperature markets. It covers 48 series in 24 US cities.
+Decision support for daily high/low temperature markets on **Kalshi** (48 series, 24 US cities) and **Polymarket** (about 50 cities worldwide, °F and °C).
 
-For every contract, Caelum estimates the probability of each outcome from free weather data, compares it with the price, and ranks the sides with positive edge after fees. AI agents (Claude Code, Codex, Cursor) use it through MCP on your existing subscription. No API key is needed.
+For any market, Caelum tells you or your AI agent:
+- exactly how it settles;
+- what is already decided;
+- what the forecasts say;
+- how reliable the forecast and the market have each been, measured on past days and past prices.
 
-Caelum never logs in to Kalshi or places orders. Its output is research, not financial advice.
+It never recommends or places a trade.
+
+Agents (Claude Code, Codex) use it through MCP on your existing Claude or ChatGPT subscription. Caelum itself calls no AI model and needs no API key.
 
 ## Setup
 
@@ -12,122 +18,150 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.11+.
 
 ```bash
 uv tool install git+https://github.com/ohrwas/Caelum    # from a local clone: uv tool install --editable .
-caelum connect claude                                    # or: codex | cursor
+caelum connect claude                                    # or: caelum connect codex
+caelum calibrate                                         # first run: ~400 days of history per station (~10 min)
+caelum backtest                                          # trust statistics from past prices (~20 min the first time)
 ```
 
-- `caelum connect <agent> --print` shows the change without making it. Existing configs are backed up, and running it twice is safe.
-- Other MCP agents can run `caelum mcp` as a stdio server.
-- **First run:** calibration downloads about 400 days of history per station (about 90 s for all 24 stations). While an agent is connected, it refreshes every 72 h in the background. Data is stored in `~/.caelum` (override with `CAELUM_HOME`).
+- `caelum connect <agent> --print` shows the change without making it. Existing configs are backed up, and running it twice is safe. Other MCP clients can run `caelum mcp` over stdio.
+- Data lives in `~/.caelum` (override with `CAELUM_HOME`). History is stored incrementally; calibrations refresh every 72 h.
+- **Open-Meteo free tier:** 10,000 weighted calls/day per IP.
+  - A first full calibration uses about 4,000; refreshes and scans use far less.
+  - Short rate limits are retried automatically; daily limits stop with the reset time.
+  - Set `OPEN_METEO_API_KEY` to use a paid plan.
 
 ## MCP tools
 
 | Tool | Returns |
 | --- | --- |
-| `scan_opportunities` | Ranked contract sides: model vs market probability, ask, fee, edge, tier, backtested hit rate, warnings |
-| `analyze_event` | One event: every bracket with edge on both sides, the 9 model forecasts, observations so far, preliminary climate report, ensemble range, NWS forecast, rules |
-| `get_observations` | A station's high/low so far today, latest METAR, last 3 climate reports |
-| `get_forecasts` | The 9 models' high/low for a day, plus the calibrated blend |
-| `track_record` | Backtest results per station, plus pooled totals |
-| `list_markets` | Open events covered |
-| `calibration_status` | Calibration freshness; can start a refresh |
+| `screen_markets` | Open markets: phase, hours left, value so far, decided brackets, forecast vs market most likely bracket, largest difference |
+| `decision_brief` | One market: settlement, state, outlook, per-bracket forecast/market/combined probability, trust, risks, what would change, related markets |
+| `compare_markets` | Whether two markets are the same bet: every settlement difference, the usual gap between their values, the gap priced now |
+| `probability` | Forecast and market probability for any range, not just listed brackets |
+| `base_rates` | Climatology within a week of a date (15 years of NWS reports for Kalshi stations) |
+| `structure_signals` | Bracket prices that sum to a locked gap, nearby stations priced off their usual gap, same-station cross-venue contradictions |
+| `trust_report` / `run_backtest` | How forecast, market and both combined performed / rebuild it |
+| `start_watch` / `get_events` | Factual events: new report, bracket decided, climate report published, 15-point moves, rules changed |
+| `get_observations`, `get_forecasts`, `track_record`, `list_markets`, `status` | Raw readings, nine-model forecasts, forecast accuracy, coverage, job status |
 
-**Prompts:** `scout` (find and vet the best ideas), `skeptic` (argue against one idea), `settlement_check` (how and when an event settles).
+**Prompts:**
+- `decide`: a step-by-step decision checklist that ends with trade-offs, not a recommendation.
+- `skeptic`: stress-tests a view.
+- `settlement_check`: explains exactly how and when a market settles.
 
 ## CLI
 
 ```bash
-caelum scan [--day today|tomorrow] [--kind high|low] [--city NAME] [--tier lock|strong|lean] [--sort tier|edge|probability|roi]
-caelum event KXHIGHNY-26NOV30
+caelum screen [--venue kalshi|polymarket|all] [--day today|tomorrow] [--kind high|low] [--city NAME] [--sort difference|closing|volume|decided]
+caelum brief KXHIGHNY-26DEC07                   # or a Polymarket slug
+caelum compare KXHIGHNY-26DEC07 highest-temperature-in-nyc-on-december-7-2026
+caelum prob KXHIGHNY-26DEC07 --at-least 50
+caelum base-rates nyc --kind high --at-least 50
+caelum structure
+caelum trust
+caelum watch [--interval 300] [--notify]
 caelum obs chicago
-caelum forecast miami --day tomorrow
-caelum track [CITY]
+caelum forecast london --unit C
+caelum track
+caelum markets
 caelum calibrate [--force]
-caelum markets [--refresh]
 ```
 
 Every command accepts `--json`.
 
-## Data sources (all free, no keys)
+## Data sources (free)
 
 | Source | Used for |
 | --- | --- |
-| Kalshi public API | Markets, bids/asks, sizes, rules |
-| Open-Meteo forecast | Hourly forecasts from 9 models: ECMWF, GFS, ICON, GEM, NBM, HRRR, UKMO, JMA, Meteo-France |
-| Open-Meteo previous-runs | Archived same-day and day-ahead forecasts, for calibration and backtests |
-| Open-Meteo ensemble | 82 ECMWF + GFS members (context only) |
+| Kalshi public API | Markets, bids/asks, rules, settled results, hourly bid/ask history |
+| Polymarket Gamma + CLOB APIs | Markets, prices, fee schedules, results, hourly price history |
+| Open-Meteo | Hourly forecasts from 9 models (ECMWF, GFS, ICON, GEM, NBM, HRRR, UKMO, JMA, Meteo-France); archived 1- and 2-day-old runs; 82-member ensembles |
 | aviationweather.gov | Live METAR reports at each settlement station |
-| Iowa Environmental Mesonet | NWS climate reports (the settlement values) and the METAR archive |
-| NWS API | Forecasters' high (a cross-check that can block a lock) |
+| Iowa Environmental Mesonet | Worldwide METAR archive; NWS climate reports (Kalshi's settlement values) |
+| NWS API | 5-minute station readings (published 1-3 h late) used as hard bounds on the official value; forecasters' outlook (shown, and a risk flag when it disagrees) |
 
-## Method
+## How settlement works
 
-1. **Blend.** Remove each model's measured bias at the station, then weight models by inverse recent error.
-2. **Uncertainty.** Use the blend's actual errors at the station over the past year, with no assumed shape. Errors are scaled up when models disagree.
-3. **Settlement day.**
-   - The observed extreme is a hard bound.
-   - The model adds the per-station gap by which the official value usually beats hourly reports (usually 0–2°F).
-   - The rest of the day is nowcast from the latest report.
-   - A preliminary NWS climate report is treated as exact.
-   - Days use local standard time, as the climate reports do.
-4. **Edge** = model probability − ask − Kalshi taker fee.
-5. **Tier.**
-   - `lock` needs all of:
-     - model probability ≥ 95%
-     - that station's backtested hit rate in the same situation ≥ 95%, over ≥ 30 calls
-     - no warnings: no stale data, no wide spread, no ≥2.5°F gap to the NWS forecast, no ≥30-point gap to a liquid market
-   - `strong`: probability ≥ 80%.
-   - `lean`: everything else.
+| Venue | Settles on | Day | Unit |
+| --- | --- | --- | --- |
+| Kalshi | NWS climate report for the named station (via The Weather Company) | Local standard time all year | °F |
+| Polymarket | Highest/lowest temperature in routine METAR reports (no SPECI) at the named airport | Local calendar date, DST included | °F or °C, rounded half up |
 
-## Backtest results
+The same city is often a different bet: NYC is Central Park on Kalshi and LaGuardia on Polymarket.
 
-Walk-forward over the last 90 days per station: each day is predicted only from earlier data and scored on six Kalshi-shaped brackets. Run 2026-11-30 across all 48 station/kind pairs.
+## How the numbers are made
 
-| Situation | Calls at ≥95% | Correct | Mean abs. error |
+1. **Forecast.**
+   - Nine models are blended after removing each model's measured bias at the station, weighted by recent skill.
+   - Uncertainty is the blend's real errors at that station over the past year, widened when models disagree.
+   - On the settlement day, readings so far are hard limits (hourly reports, NWS 5-minute readings, preliminary climate reports) and the rest of the day is nowcast from the latest report.
+2. **Replay without look-ahead.** For the last 90 days, the forecast is rebuilt at fixed checkpoints using only data available then: archived forecasts at least 1 day older than the valid hour on the day, or 2 days older the day before.
+3. **Market view.** Bracket midpoints rescaled to 100%.
+4. **Combined probability.** A logistic regression of the outcome on the forecast and market probabilities, per venue and situation. It is fitted on the oldest 60% of days and scored on the newest 40%.
+5. **Trust.** Across every past bracket and checkpoint at real prices: log loss and Brier score of forecast, market and combined, and which was closer when they disagreed by 10-20, 20-30 and 30+ points.
+
+## Results
+
+Run 2026-12-06. `caelum track` and `caelum trust` show current numbers.
+
+**Forecast accuracy** (replay without look-ahead, last 90 days, all stations):
+
+| Venue, situation | Calls at ≥95% | Right | Mean abs. error |
 | --- | ---: | ---: | ---: |
-| Next day | 6,120 | 98.6% | 1.54°F |
-| Same day, before observations | 11,259 | 99.5% | 0.97°F |
-| Intraday, with observations | 109,664 | 99.2% | 0.94°F |
+| Kalshi, day before | 12,519 | 98.4% | 1.71°F |
+| Kalshi, on the day | 106,337 | 99.2% | 1.02°F |
+| Polymarket, day before | 155,463 | 99.4% | 1.12° |
+| Polymarket, on the day | 590,762 | 99.8% | 0.54° |
 
-| Next-day forecast (mean abs. error) | °F |
-| --- | ---: |
-| Caelum blend | 1.49 |
-| Best single model, per station | 1.80 |
-| Raw NOAA NBM | 2.10 |
+**Forecast vs market** (7,052 settled events, 521,224 bracket-checkpoints at real prices):
 
-`caelum track` shows current numbers per station.
+| Venue, situation | Better guide (log loss) | When they disagreed by 30+ points |
+| --- | --- | --- |
+| Kalshi, day before | Market (0.341 vs 0.412); combined 0.338 | market closer 69% |
+| Kalshi, early on the day | Market (0.340 vs 0.415) | market closer 73% |
+| Kalshi, later on the day | Market (0.258 vs 0.395) | market closer 87% |
+| Polymarket, day before | Forecast (0.224 vs 0.255); combined 0.203 | forecast closer 89% |
+| Polymarket, on the day | Forecast (0.098-0.191 vs 0.131-0.221) | forecast closer 87-88% |
+
+What this means for a decision:
+- **On Kalshi, the price has been the better guide.** A forecast that disagrees with it is usually missing something, often 5-minute readings (see Limits). Acting on those disagreements lost about 13% after fees in the backtest.
+- **On Polymarket, the forecast has scored better** than recorded prices. Those prices are last trades, which can be stale on thin brackets, so this may not hold against live order books. Treat it as unverified.
+- **Every brief carries these numbers** for its own venue and situation, so an agent can weigh a disagreement by its track record.
 
 ## Limits
 
-- Most ≥95% calls are on contracts already priced at 93–99¢. A high hit rate does not mean high profit.
-- The backtest is scored against settlements, not against historical Kalshi prices. A large gap from a liquid market is more often a model blind spot than an edge.
-- One station/kind scored 87% on next-day ≥95% calls; the lock rule excludes it.
-- Archived same-day forecasts are fresher than what is live at the same hour. Calls before 10 AM are judged with day-ahead errors; later calls may be slightly optimistic.
-- Kalshi settles on The Weather Company's report of the NWS climate value. It normally matches the NWS report, but not always.
+- **Unseen readings.** Kalshi's official value uses continuous sensor readings.
+  - Caelum bounds it with the NWS's free 5-minute readings, but those are published 1-3 h late and come in whole °C. Each brief shows how old the latest one is.
+  - Some stations, such as Central Park, publish none.
+  - So late on the day the market may still know more.
+- **Polymarket history** has last prices only, so its market view in the backtest is approximate.
+- **Kalshi history** is hourly candle closes.
+- **Kalshi's settlement source.** It settles on The Weather Company's report of the NWS value, which normally matches the NWS report but not always.
+- **Snapshots.** Quotes are snapshots; check the live book and the rules.
 
 ## Development
 
 ```bash
 uv sync
-uv run pytest -q                 # offline tests
-uv run caelum scan --limit 10
+uv run pytest -q
+uv run caelum screen --limit 10
 ```
 
 | Path | Contents |
 | --- | --- |
-| `backend/caelum/sources/` | Data clients (fetch and parse only) |
-| `backend/caelum/model.py` | Blend, error model, settlement-day distributions |
-| `backend/caelum/calibration.py` | History download, fit, walk-forward backtest |
-| `backend/caelum/scanner.py` | Fees, edge, tiers, ranking |
-| `backend/caelum/engine.py` | Facade used by the CLI and the MCP server |
-| `backend/caelum/mcp_server.py`, `cli.py`, `connect.py` | MCP server (official SDK), CLI (Typer), agent registration |
+| `backend/caelum/sources/` | Kalshi, Polymarket, Open-Meteo, METAR/IEM, NWS clients |
+| `backend/caelum/model.py`, `calibration.py` | Forecast model; history, fit, no-look-ahead replay |
+| `backend/caelum/pricebacktest.py` | Replay vs past prices, trust statistics, combined probability |
+| `backend/caelum/brief.py`, `structure.py`, `watch.py` | Decision briefs; cross-market checks; events |
+| `backend/caelum/engine.py`, `mcp_server.py`, `cli.py` | Facade, MCP server (official SDK), CLI (Typer) |
 
 ## NYC dashboard (original app)
 
-FastAPI + React view of NYC high-temperature markets.
+A FastAPI + React view of NYC high-temperature markets.
 
 ```bash
 cd backend && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && uvicorn app.main:app --reload
 cd frontend && npm install && npm run dev        # http://localhost:5173
 ```
 
-Tests: `cd backend && PYTHONPATH=. python -m unittest discover -s tests`. Frontend checks: `cd frontend && npm run lint && npm run build`. Design notes are in `docs/`.
+Tests: `cd backend && PYTHONPATH=. python -m unittest discover -s tests`. Frontend checks: `cd frontend && npm run lint && npm run build`.

@@ -6,7 +6,9 @@ come from the NWS station API, so forecasts are pulled for the exact sensor
 location, not the city centre.
 """
 
-from dataclasses import dataclass
+import json
+import threading
+from dataclasses import asdict, dataclass
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,77 @@ SEED_SERIES: list[tuple[str, str, str]] = [
 ]
 
 
+# ------------------------------------------------------------------ stations beyond Kalshi's
+
+_extra: dict[str, Station] = {}
+_lock = threading.Lock()
+
+
+def _extra_path():
+    from caelum.calibration import caelum_home
+
+    return caelum_home() / "stations.json"
+
+
+def _load_extra() -> None:
+    if _extra:
+        return
+    try:
+        for row in json.loads(_extra_path().read_text()):
+            _extra[row["icao"]] = Station(**row)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+
+
+def register_station(station: Station) -> None:
+    with _lock:
+        _load_extra()
+        _extra[station.icao] = station
+        path = _extra_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps([asdict(s) for s in _extra.values()], indent=1))
+
+
+def get_station(key: str) -> Station | None:
+    """A station by Kalshi CLI code ("NYC") or by ICAO ("KLGA", "EGLC")."""
+    key = (key or "").upper()
+    if key in STATIONS:
+        return STATIONS[key]
+    with _lock:
+        _load_extra()
+        if key in _extra:
+            return _extra[key]
+    for s in STATIONS.values():
+        if s.icao == key:
+            return Station(key, s.icao, s.city, s.name, s.lat, s.lon, s.tz)
+    return None
+
+
+def resolve_icao(icao: str, city: str, http) -> Station:
+    """Look up an ICAO station's coordinates (aviationweather.gov) and time zone (Open-Meteo), then cache it."""
+    found = get_station(icao)
+    if found is not None:
+        return found
+    info = http.get_json("https://aviationweather.gov/api/data/stationinfo", {"ids": icao, "format": "json"}, ttl=86400)
+    if not info:
+        raise ValueError(f"unknown station {icao}")
+    lat, lon = float(info[0]["lat"]), float(info[0]["lon"])
+    meta = http.get_json(
+        "https://api.open-meteo.com/v1/forecast",
+        {"latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 1, "daily": "temperature_2m_max"},
+        ttl=86400,
+    )
+    station = Station(icao, icao, city, str(info[0].get("site", icao)), round(lat, 4), round(lon, 4), meta["timezone"])
+    register_station(station)
+    return station
+
+
+def all_known() -> list[Station]:
+    with _lock:
+        _load_extra()
+        return list(STATIONS.values()) + list(_extra.values())
+
+
 def find_station(text: str) -> Station | None:
     """Look a station up by CLI code, ICAO id or (part of) the city name."""
     key = (text or "").strip()
@@ -93,4 +166,10 @@ def find_station(text: str) -> Station | None:
     if lower in aliases:
         return STATIONS[aliases[lower]]
     matches = [s for s in STATIONS.values() if lower in s.city.lower()]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    found = get_station(upper)
+    if found:
+        return found
+    extra = [s for s in all_known() if s.code not in STATIONS and lower in s.city.lower()]
+    return extra[0] if len(extra) == 1 else None

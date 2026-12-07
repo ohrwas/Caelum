@@ -1,8 +1,8 @@
-"""Caelum: a read-only scanner for Kalshi daily temperature markets.
+"""Caelum: decision support for Kalshi and Polymarket daily temperature markets.
 
-It reads public weather and market data, estimates a probability for every
-temperature range, and ranks the contracts whose price looks wrong. It never
-logs in to Kalshi and never places orders.
+It tells people and AI agents exactly how a market settles, what is already decided,
+what the forecasts say, and how reliable the forecast and the market have each been,
+measured on past days and past prices. It never recommends or places a trade.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.4.0"

@@ -1,4 +1,4 @@
-"""`caelum connect claude|codex|cursor`: register `caelum mcp` with an AI agent.
+"""`caelum connect claude|codex`: register `caelum mcp` with an AI agent.
 
 Your agent then runs Caelum's tools on your own Claude or ChatGPT subscription; no API key
 is involved. Edits are idempotent and existing config files are backed up first.
@@ -13,7 +13,7 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
-AGENTS = ("claude", "codex", "cursor")
+AGENTS = ("claude", "codex")
 
 
 class ConnectError(RuntimeError):
@@ -69,27 +69,7 @@ def connect(agent: str, print_only: bool = False, home: Path | None = None) -> d
         _write(path, new)
         return {**result, "action": "added"}
 
-    path = (home or Path.home()) / ".cursor" / "mcp.json"
-    entry = {"command": cmd, "args": ["mcp"]}
-    result.update(path=str(path), config=json.dumps({"mcpServers": {"caelum": entry}}, indent=2))
-    try:
-        raw = path.read_text(encoding="utf-8") if path.exists() else ""
-        config = json.loads(raw) if raw.strip() else {}
-        servers = config.get("mcpServers", {})
-        if not isinstance(servers, dict):
-            raise ValueError('expected an "mcpServers" object')
-    except ValueError as error:
-        raise ConnectError(f"{path} is not valid JSON for Cursor ({error}); fix or move it, then re-run") from None
-    if servers.get("caelum") == entry:
-        return {**result, "action": "unchanged"}
-    if "caelum" in servers:
-        return {**result, "action": "exists_custom"}
-    if print_only:
-        return {**result, "action": "would_add"}
-    result["backup"] = _backup(path)
-    config["mcpServers"] = {**servers, "caelum": entry}
-    _write(path, json.dumps(config, indent=2) + "\n")
-    return {**result, "action": "added"}
+    raise ConnectError(f"unknown agent '{agent}'")  # unreachable: validated above
 
 
 def _backup(path: Path) -> str | None:
