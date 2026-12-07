@@ -24,6 +24,7 @@ from caelum.sources.polymarket import Polymarket
 from caelum.stations import SEED_SERIES, STATIONS, Station, all_known, find_station, get_station, resolve_icao
 
 STALE_MINUTES = 75
+SCREEN_SORTS = ("difference", "closing", "volume", "decided")
 NWS_DISAGREE_F = 2.5
 UNCALIBRATED = LeadFit(Blend({m: 1 / len(MODELS) for m in MODELS}, {}), DEFAULT_ERROR, 0, None, {})
 
@@ -182,6 +183,8 @@ class Caelum:
     def screen(self, day: str = "all", kind: str = "all", cities: list[str] | None = None, sort: str = "difference",
                limit: int = 25, build: bool = True, venues: tuple[str, ...] = ("kalshi", "polymarket")) -> dict:
         """A neutral overview of open markets, to choose which ones to brief. No recommendations."""
+        if sort not in SCREEN_SORTS:
+            raise ValueError(f"unknown sort '{sort}' (use {', '.join(SCREEN_SORTS)})")
         rows, errors = self.assess(day, kind, cities, build, venues)
         keys = {
             "difference": lambda r: -abs((r["largest_difference"] or {}).get("forecast", 0) - ((r["largest_difference"] or {}).get("market") or 0)),
@@ -189,7 +192,7 @@ class Caelum:
             "volume": lambda r: -r["volume"],
             "decided": lambda r: -r["decided_brackets"] / max(1, r["brackets"]),
         }
-        rows.sort(key=keys.get(sort, keys["difference"]))
+        rows.sort(key=keys[sort])
         shown = [{k: v for k, v in r.items() if k != "probabilities"} for r in rows[:limit]]
         return {"generated_at": utc_now().isoformat(), "disclaimer": brief.DISCLAIMER, "events": len(rows),
                 "sorted_by": sort, "markets": shown,
@@ -603,7 +606,8 @@ class Caelum:
         info.update({
             "observed_so_far": day_obs.extreme(event.kind) if spec.truth == "cli" else observed,
             "reports_today": len(day_obs.reports),
-            "latest_report": None if not day_obs.latest else {"time": day_obs.latest.time.isoformat(), "temp": day_obs.latest.temp},
+            "latest_report": None if not day_obs.latest else {"time": day_obs.latest.time.isoformat(), "temp": day_obs.latest.temp,
+                                                             "routine": day_obs.latest.routine},
         })
         if observed is None and official is None:
             warnings.append("no observations yet today")

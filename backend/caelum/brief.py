@@ -112,9 +112,28 @@ def state_section(info: dict, mode: str) -> dict:
     keys = ("observed_so_far", "reports_today", "latest_report", "hours_left_in_day", "preliminary_climate_report",
             "preliminary_covers_until", "final_climate_report", "rest_of_day_forecast")
     out = {k: info[k] for k in keys if k in info}
-    out["phase"] = {"next_day": "before the settlement day", "intraday": "settlement day in progress",
-                    "reported": "settled by the final climate report"}.get(mode, mode)
+    out["phase"] = phase_label(mode, info)
     return out
+
+
+PHASES = {
+    "next_day": "before the settlement day",
+    "intraday": "settlement day in progress",
+    "day_over": "day over, waiting for the official value",
+    "reported": "settled by the final climate report",
+}
+
+
+def phase_key(mode: str, info: dict) -> str:
+    """mode, except a finished day that has no final report yet reads 'day_over'."""
+    if mode == "intraday" and info.get("hours_left_in_day") == 0:
+        return "day_over"
+    return mode
+
+
+def phase_label(mode: str, info: dict) -> str:
+    key = phase_key(mode, info)
+    return PHASES.get(key, key)
 
 
 def outlook_section(dist: Distribution, info: dict, ensemble: dict, nws: list) -> dict:
@@ -217,9 +236,10 @@ def summary_row(event: Event, city: str, rows: list[dict], info: dict, mode: str
     widest = max(gaps, key=lambda r: abs(r["difference"]), default=None)
     return {
         "venue": event.venue, "event": event.event_ticker, "city": city, "station": event.station, "kind": event.kind,
-        "day": event.day.isoformat(), "unit": event.unit, "phase": mode,
+        "day": event.day.isoformat(), "unit": event.unit, "phase": phase_key(mode, info),
         "hours_left": info.get("hours_left_in_day"), "value_so_far": info.get("observed_so_far"),
         "latest_report": (info.get("latest_report") or {}).get("time"),
+        "latest_routine": (info.get("latest_report") or {}).get("routine", True),
         "preliminary_report": info.get("preliminary_climate_report"), "final_report": info.get("final_climate_report"),
         "forecast_most_likely": top("forecast_probability"), "market_most_likely": top("market_probability"),
         "largest_difference": None if widest is None else {"bracket": widest["bracket"], "forecast": widest["forecast_probability"],
