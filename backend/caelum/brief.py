@@ -109,7 +109,7 @@ def settlement_section(event: Event, target: Target, cal: StationCalibration | N
 
 
 def state_section(info: dict, mode: str) -> dict:
-    keys = ("observed_so_far", "reports_today", "latest_report", "hours_left_in_day", "preliminary_climate_report",
+    keys = ("observed_so_far", "five_minute_readings", "reports_today", "latest_report", "hours_left_in_day", "preliminary_climate_report",
             "preliminary_covers_until", "final_climate_report", "rest_of_day_forecast")
     out = {k: info[k] for k in keys if k in info}
     out["phase"] = phase_label(mode, info)
@@ -175,9 +175,13 @@ def risk_section(event: Event, target: Target, cal: StationCalibration | None, i
     station, spec = target.station, event.spec
     risks = [{"risk": "data", "detail": w} for w in warnings]
     if spec.truth == "cli" and info.get("observed_so_far") is not None and "final_climate_report" not in info:
-        risks.append({"risk": "unseen readings", "detail": "The official value uses continuous sensor readings. Traders can watch 5-minute "
-                      "data that Caelum cannot see in real time (free feeds lag ~4 h), so a market pricing values beyond the hourly "
-                      "reports may already know about a higher/lower reading."})
+        if info.get("five_minute_readings"):
+            detail = ("The official value uses continuous sensor readings. Caelum uses the NWS 5-minute readings, which run about "
+                      "an hour behind, so the last hour may hold a higher/lower reading the market already knows about.")
+        else:
+            detail = ("The official value uses continuous sensor readings. This station publishes no free 5-minute readings, so a "
+                      "market pricing values beyond the hourly reports may already know about a higher/lower reading.")
+        risks.append({"risk": "unseen readings", "detail": detail})
     if spec.truth == "cli":
         risks.append({"risk": "settlement source", "detail": "Kalshi uses The Weather Company's report of the NWS value; it normally matches the NWS climate report but can differ."})
         offset = datetime.now(ZoneInfo(station.tz)).utcoffset()

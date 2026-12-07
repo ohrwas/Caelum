@@ -78,7 +78,7 @@ Every command accepts `--json`.
 | Open-Meteo | Hourly forecasts from 9 models (ECMWF, GFS, ICON, GEM, NBM, HRRR, UKMO, JMA, Meteo-France); archived 1- and 2-day-old runs; 82-member ensembles |
 | aviationweather.gov | Live METAR reports at each settlement station |
 | Iowa Environmental Mesonet | Worldwide METAR archive; NWS climate reports (Kalshi's settlement values) |
-| NWS API | Forecasters' outlook (shown, and a risk flag when it disagrees) |
+| NWS API | 5-minute station readings (about 1 h behind) used as hard bounds on the official value; forecasters' outlook (shown, and a risk flag when it disagrees) |
 
 ## How settlement works
 
@@ -94,7 +94,7 @@ The same city is often a different bet: NYC is Central Park on Kalshi and LaGuar
 1. **Forecast.**
    - Nine models are blended after removing each model's measured bias at the station, weighted by recent skill.
    - Uncertainty is the blend's real errors at that station over the past year, widened when models disagree.
-   - On the settlement day, readings so far are hard limits and the rest of the day is nowcast from the latest report.
+   - On the settlement day, readings so far are hard limits (hourly reports, NWS 5-minute readings, preliminary climate reports) and the rest of the day is nowcast from the latest report.
 2. **Replay without look-ahead.** For the last 90 days, the forecast is rebuilt at fixed checkpoints using only data available then: archived forecasts at least 1 day older than the valid hour on the day, or 2 days older the day before.
 3. **Market view.** Bracket midpoints rescaled to 100%.
 4. **Combined probability.** A logistic regression of the outcome on the forecast and market probabilities, per venue and situation. It is fitted on the oldest 60% of days and scored on the newest 40%.
@@ -130,7 +130,10 @@ What this means for a decision:
 
 ## Limits
 
-- **Unseen readings.** Kalshi's official value uses continuous sensor readings. Traders can watch 5-minute data that Caelum can't get in time (free feeds lag about 4 h), so late on the day the market may know more.
+- **Unseen readings.** Kalshi's official value uses continuous sensor readings.
+  - Caelum bounds it with the NWS's free 5-minute readings, but those run about an hour behind and come in whole °C.
+  - Some stations, such as Central Park, publish none.
+  - So late on the day the market may still know more.
 - **Polymarket history** has last prices only, so its market view in the backtest is approximate.
 - **Kalshi history** is hourly candle closes.
 - **Kalshi's settlement source.** It settles on The Weather Company's report of the NWS value, which normally matches the NWS report but not always.

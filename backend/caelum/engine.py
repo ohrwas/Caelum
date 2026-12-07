@@ -12,7 +12,7 @@ import math
 
 from caelum import brief, pricebacktest, structure
 from caelum.calibration import CalibrationStore, LeadFit, StationCalibration, Target, caelum_home, calibrate_target
-from caelum.climate import convert_f, day_of, day_window, hour_of_day, hours_left, utc_now
+from caelum.climate import c_to_f, convert_f, day_of, day_window, hour_of_day, hours_left, round_half_up, utc_now
 from caelum.http import Http, ProviderError
 from caelum.markets import KALSHI_SPEC, Event, Spec
 from caelum.model import DEFAULT_ERROR, DEFAULT_PEAK_EXCESS, Blend, Distribution, conditioned_distribution, forecast_distribution, remaining_scale, rest_of_day_extreme
@@ -524,6 +524,32 @@ class Caelum:
                     nws_highs[station.code] = result
         return {"forecasts": forecasts, "metars": metars, "nws_highs": nws_highs, "errors": errors, "climate_reports": {}}
 
+    def _five_minute_extreme(self, station: Station, start: datetime, end: datetime, kind: str, live: dict) -> dict | None:
+        """A hard bound on the official value from NWS 5-minute readings so far today.
+
+        A whole-°C reading c means the true temperature was at least c - 0.5 °C (highs) or at
+        most c + 0.5 °C (lows), so the official whole-°F value cannot be on the other side of
+        that. Readings with tenths (the METARs) are exact.
+        """
+        cache = live.setdefault("five_minute", {})
+        if station.icao not in cache:
+            try:
+                cache[station.icao] = self.nws.five_minute_readings(station, start)
+            except (ProviderError, KeyError, ValueError):
+                cache[station.icao] = []
+        readings = [(t, c, whole) for t, c, whole in cache[station.icao] if start <= t < end]
+        five = [r for r in readings if r[2]]
+        if not five:
+            return None
+        def bound(c, whole):
+            if not whole:
+                return round_half_up(c_to_f(c))
+            return round_half_up(c_to_f(c - 0.5)) if kind == "high" else round_half_up(c_to_f(c + 0.5))
+        bounds = [bound(c, whole) for _, c, whole in readings]
+        value = max(bounds) if kind == "high" else min(bounds)
+        return {"bound_f": value, "readings": len(five), "latest": five[-1][0].isoformat(),
+                "meaning": f"official {kind} is {'at least' if kind == 'high' else 'at most'} {value}°F from NWS 5-minute readings (about 1 h behind)"}
+
     def _nws_highs(self, station: Station) -> dict:
         try:
             return self.nws.daytime_highs(station)
@@ -594,6 +620,12 @@ class Caelum:
             return forecast_distribution(value, fit.error, spread, scale=1.0 if lead == 1 else 1.25), "next_day", at, info, warnings
 
         day_obs = self.obs.day(station, event.day, live["metars"].get(station.icao, []), basis=spec.basis, unit=spec.unit, routine_only=spec.truth == "metar")
+        bound, five = None, None
+        if spec.truth == "cli" and station.icao.startswith("K"):
+            five = self._five_minute_extreme(station, start, end, event.kind, live)
+            if five is not None:
+                bound = five["bound_f"]
+                info["five_minute_readings"] = five
         covered = report.covers_until() if report is not None and official is not None else None
         if covered is not None:
             late = [r.temp for r in day_obs.reports if r.time > covered]
@@ -609,7 +641,7 @@ class Caelum:
             "latest_report": None if not day_obs.latest else {"time": day_obs.latest.time.isoformat(), "temp": day_obs.latest.temp,
                                                              "routine": day_obs.latest.routine},
         })
-        if observed is None and official is None:
+        if observed is None and official is None and bound is None:
             warnings.append("no observations yet today")
             info["track"] = track("intraday", hour)
             return forecast_distribution(value, fit.error, spread), "intraday", hour, info, warnings
@@ -626,7 +658,9 @@ class Caelum:
         remaining = rest_of_day_extreme(blended, latest, cut, end, event.kind) if left > 0 else None
         info["rest_of_day_forecast"] = _r1(remaining)
         pmf = (cal.peak_excess if cal else DEFAULT_PEAK_EXCESS) if spec.truth == "cli" else {0: 1.0}
-        dist = conditioned_distribution(event.kind, observed, pmf, remaining, fit.error, spread, remaining_scale(left), reported=official)
+        hard = [v for v in (official, bound) if v is not None]
+        floor = (max(hard) if event.kind == "high" else min(hard)) if hard else None
+        dist = conditioned_distribution(event.kind, observed, pmf, remaining, fit.error, spread, remaining_scale(left), reported=floor)
         info["track"] = track("intraday", hour)
         return dist, "intraday", hour, info, warnings
 

@@ -387,6 +387,21 @@ def test_finished_day_reads_as_day_over():
     assert brief.phase_label("intraday", {"hours_left_in_day": 0}) == "day over, waiting for the official value"
 
 
+def test_five_minute_readings_bound_the_official_value():
+    from caelum.engine import Caelum
+
+    start, end = datetime(2026, 12, 6, 8, tzinfo=UTC), datetime(2026, 12, 7, 8, tzinfo=UTC)
+    readings = [(datetime(2026, 12, 6, 20, tzinfo=UTC), 7.0, True),    # whole °C: true temp >= 6.5 °C = 43.7 °F
+                (datetime(2026, 12, 6, 21, tzinfo=UTC), 6.1, False),   # METAR tenths: exact 43 °F
+                (datetime(2026, 12, 7, 9, tzinfo=UTC), 20.0, True)]    # after the day: ignored
+    live = {"five_minute": {"KSEA": readings}}
+    high = Caelum()._five_minute_extreme(STATIONS["SEA"], start, end, "high", live)
+    low = Caelum()._five_minute_extreme(STATIONS["SEA"], start, end, "low", live)
+    assert high["bound_f"] == 44 and high["readings"] == 1
+    assert low["bound_f"] == 43  # the exact 43 °F METAR is lower than the 7 °C reading's ceiling (45.5 -> 46)
+    assert Caelum()._five_minute_extreme(STATIONS["SEA"], start, end, "high", {"five_minute": {"KSEA": [readings[1]]}}) is None
+
+
 def test_within_days_wraps_the_year():
     from caelum.engine import _within_days
 

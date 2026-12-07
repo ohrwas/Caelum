@@ -81,7 +81,7 @@ def _short_risk(risk: dict) -> str | None:
     if kind in ("settlement source", "report rules"):
         return None
     if kind == "unseen readings":
-        return "the market may see 5-minute readings Caelum can't"
+        return "5-min data runs ~1 h behind; the market may know the last hour" if "Caelum uses" in detail else "no free 5-min data here; the market may know more"
     if kind == "forecast uncertainty":
         return "models disagree more than usual today"
     if kind == "day window":
@@ -110,13 +110,19 @@ def _render_brief(d: dict) -> None:
         now = f"day not started ({st.get('hours_left_in_day', 0):.0f} h to go)"
     else:
         now = f"{st['observed_so_far']}{unit} so far, {st.get('hours_left_in_day', 0):.1f} h left"
+        five = st.get("five_minute_readings")
+        if five:
+            sign = ">=" if d["kind"] == "high" else "<="
+            now += f", 5-min data says {sign}{five['bound_f']}{unit}"
         if st.get("preliminary_climate_report") is not None:
             now += f", preliminary report {st['preliminary_climate_report']}{unit}"
     typer.echo(f"Now:      {now}")
 
     dist = o["distribution"]
-    nws = f", NWS says {o['nws_forecast_high_f']}" if o.get("nws_forecast_high_f") else ""
-    typer.echo(f"Forecast: {dist['most_likely_f']}{unit} most likely (80% range {dist['p10_f']}-{dist['p90_f']}){nws}")
+    models = list((o.get("model_forecasts") or {}).values())
+    spread = f"; {len(models)} models say {min(models):.0f}-{max(models):.0f}" if models else ""
+    nws = f", NWS {o['nws_forecast_high_f']}" if o.get("nws_forecast_high_f") else ""
+    typer.echo(f"Forecast: {dist['most_likely_f']}{unit} most likely (80% range {dist['p10_f']}-{dist['p90_f']}){spread}{nws}")
 
     typer.echo("")
     typer.echo(f"  {'bracket':14} {'forecast':>8} {'market':>7}")
